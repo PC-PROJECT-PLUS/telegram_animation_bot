@@ -1,22 +1,48 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
 import express from 'express';
+import { POPULAR_COUNTRIES, formatCountryList, resolveCountry } from './src/countries.js';
+import {
+  addDaysIso,
+  buildDetailCaption,
+  buildNotificationCaption,
+  buildSlideCaption,
+  escapeHtml,
+  getDisplayTitle,
+  getTodayIso,
+} from './src/format.js';
+import { createStateStore } from './src/state.js';
+import {
+  createTmdbClient,
+  extractDirectors,
+  extractRegionalReleaseDate,
+  extractStudios,
+  extractTrailerUrl,
+  getBestImageUrl,
+  translateStatus,
+} from './src/tmdb.js';
 
-const app = express();
-app.use(express.json());
+if (!process.env.TMDB_API_KEY && fs.existsSync('.env')) {
+  process.loadEnvFile?.('.env');
+}
 
 const PORT = process.env.PORT || 3000;
 const TMDB_API_KEY = process.env.TMDB_API_KEY;
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
-const MY_CHAT_ID = String(process.env.TELEGRAM_CHAT_ID);
+const MY_CHAT_ID = String(process.env.TELEGRAM_CHAT_ID || '');
 const PUBLIC_URL = process.env.PUBLIC_URL;
+const NOTIFY_WINDOW_DAYS = Number(process.env.NOTIFY_WINDOW_DAYS || 60);
+const CHECK_INTERVAL_MINUTES = Number(process.env.CHECK_INTERVAL_MINUTES || 240);
 
-// Tiene traccia dei film già mostrati con /uscite per evitare doppioni nella sessione
-const seenMovieIds = new Set();
+const app = express();
+app.use(express.json());
+
+const stateStore = createStateStore();
+const tmdb = createTmdbClient(TMDB_API_KEY);
+
+let isCheckingBackground = false;
 
 // --- HELPER TELEGRAM ---
-
-function escapeMd(text) {
-  return String(text || '').replace(/[_*[\]()~`>#+\-=|{}.!]/g, '\\$&');
-}
 
 async function tgApi(method, body) {
   const res = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/${method}`, {
@@ -24,286 +50,623 @@ async function tgApi(method, body) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  return res.json();
+  const json = await res.json();
+  if (!json.ok && !String(json.description || '').includes('message is not modified')) {
+    console.error(`Telegram API ${method} errore:`, json.description || json);
+  }
+  return json;
 }
 
-// --- CHIAMATE API TMDB ---
+function buildInfoCallbackData(movieId, region, releaseDate) {
+  const safeRegion = region || 'GLOBAL';
+  const safeDate = releaseDate || '';
+  return `info_${movieId}_${safeRegion}_${safeDate}`;
+}
 
-async function fetchCinemaAnimation({ dateGte, dateLte, page = 1, sortBy = 'primary_release_date.asc' }) {
-  const url = new URL('https://api.themoviedb.org/3/discover/movie');
-  url.searchParams.set('api_key', TMDB_API_KEY);
-  url.searchParams.set('with_genres', '16');           // Genere: Animazione
-  url.searchParams.set('with_release_type', '2|3');    // Solo uscita al cinema
-  url.searchParams.set('with_runtime.gte', '45');      // Esclude corti sotto i 45 min
-  url.searchParams.set('language', 'it-IT');
-  url.searchParams.set('sort_by', sortBy);
-  url.searchParams.set('page', String(page));
+function buildSliderKeyboard(sessionId, index, total, movie, region, releaseDate) {
+  const rows = [];
+  if (total > 1) {
+    const prevIndex = (index - 1 + total) % total;
+    const nextIndex = (index + 1) % total;
+    rows.push([
+      { text: '⬅️ Prec.', callback_data: `slide_${sessionId}_${prevIndex}` },
+      { text: `🎞 ${index + 1} / ${total}`, callback_data: 'noop' },
+      { text: 'Succ. ➡️', callback_data: `slide_${sessionId}_${nextIndex}` },
+    ]);
+  }
+  rows.push([
+    {
+      text: '📋 Scheda completa e Trailer',
+      callback_data: buildInfoCallbackData(movie.id, region, releaseDate),
+    },
+  ]);
+  return { inline_keyboard: rows };
+}
 
-  // Usa primary_release_date per evitare riedizioni o vecchi film
-  if (dateGte) url.searchParams.set('primary_release_date.gte', dateGte);
-  if (dateLte) url.searchParams.set('primary_release_date.lte', dateLte);
+function prefetchAdjacentSlides(movies, currentIndex) {
+  const indices = [currentIndex + 1, currentIndex + 2, currentIndex - 1]
+    .filter(i => i >= 0 && i < movies.length);
+  for (const idx of indices) {
+    tmdb.fetchMovieDetails(movies[idx].id).catch(() => {});
+  }
+}
 
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`TMDb HTTP ${res.status}`);
-  const data = await res.json();
-
-  // Filtro aggiuntivo lato server per garantire date coerenti
-  if (data.results) {
-    data.results = data.results.filter(m => {
-      if (!m.release_date) return false;
-      if (dateGte && m.release_date < dateGte) return false;
-      if (dateLte && m.release_date > dateLte) return false;
-      return true;
-    });
+async function prepareSlidePayload(session, index) {
+  const movie = session.movies[index];
+  let details = null;
+  try {
+    details = await tmdb.fetchMovieDetails(movie.id);
+  } catch (err) {
+    console.error(`Dettagli slide falliti per movie ${movie.id}:`, err.message);
   }
 
-  return data;
-}
-
-async function fetchMovieDetails(movieId) {
-  const url = new URL(`https://api.themoviedb.org/3/movie/${movieId}`);
-  url.searchParams.set('api_key', TMDB_API_KEY);
-  url.searchParams.set('language', 'it-IT');
-  url.searchParams.set('append_to_response', 'credits,videos');
-
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`TMDb Detail HTTP ${res.status}`);
-  return res.json();
-}
-
-// --- LOGICA COMANDO /uscite (RICERCA MANUALE IMMEDIATA) ---
-
-async function checkUpcomingReleasesOnDemand(chatId, forceAll = false) {
-  const today = new Date().toISOString().split('T')[0];
-  // Finestra di 60 giorni da oggi (modificabile a piacere, es. 90 o 120)
-  const horizon = new Date(Date.now() + 60 * 86400000).toISOString().split('T')[0];
-
-  const data = await fetchCinemaAnimation({
-    dateGte: today,
-    dateLte: horizon,
-    sortBy: 'primary_release_date.asc',
+  const releaseDate = extractRegionalReleaseDate(
+    details,
+    session.region,
+    movie.release_date,
+  );
+  const caption = buildSlideCaption({
+    badge: session.badge,
+    title: getDisplayTitle(details || movie),
+    originalTitle: details?.original_title || movie.original_title,
+    releaseDate,
+    studios: extractStudios(details),
+    countriesText: details ? formatCountryList(details.production_countries) : '',
+    regionLabel: session.regionLabel,
   });
 
-  const movies = (data.results || []).filter(m => forceAll || !seenMovieIds.has(m.id));
+  const imageUrl = getBestImageUrl(details || movie, 'w780');
+  const replyMarkup = buildSliderKeyboard(
+    session.id,
+    index,
+    session.movies.length,
+    movie,
+    session.region,
+    releaseDate,
+  );
 
+  return { caption, imageUrl, replyMarkup };
+}
+
+// --- SLIDER INTERATTIVO ---
+
+async function sendMovieSlider({ chatId, movies, badge, region = null, regionLabel = null, emptyMessage }) {
   if (!movies.length) {
     await tgApi('sendMessage', {
       chat_id: chatId,
-      text:
-        `✅ Nessun *nuovo* film d'animazione in uscita al cinema nei prossimi 60 giorni\\.\n\n` +
-        `_Scrivi \`/uscite tutto\` se vuoi rivedere anche quelli già mostrati\\._`,
-      parse_mode: 'MarkdownV2',
+      text: emptyMessage || "ℹ️ Nessun film d'animazione trovato per questa selezione.",
+      parse_mode: 'HTML',
     });
     return;
   }
 
-  await tgApi('sendMessage', {
-    chat_id: chatId,
-    text: `🔎 Trovati *${movies.length}* film d'animazione in arrivo al cinema:`,
-    parse_mode: 'MarkdownV2',
-  });
+  const sessionId = crypto.randomBytes(4).toString('hex');
+  const compactMovies = movies.map(m => ({
+    id: m.id,
+    title: m.title,
+    original_title: m.original_title,
+    release_date: m.release_date,
+    poster_path: m.poster_path,
+    backdrop_path: m.backdrop_path,
+  }));
 
-  for (const movie of movies) {
-    seenMovieIds.add(movie.id);
+  const session = {
+    id: sessionId,
+    badge,
+    region,
+    regionLabel,
+    movies: compactMovies,
+  };
+  stateStore.saveSliderSession(sessionId, session);
 
-    const title = escapeMd(movie.title || movie.original_title);
-    const date = escapeMd(movie.release_date || 'Da definire');
-    const lang = escapeMd((movie.original_language || 'N/D').toUpperCase());
+  const { caption, imageUrl, replyMarkup } = await prepareSlidePayload(session, 0);
+  prefetchAdjacentSlides(compactMovies, 0);
 
-    const caption =
-      `🎟️ *In uscita al cinema*\n\n` +
-      `🎬 *${title}*\n` +
-      `📅 *Data:* ${date}\n` +
-      `🌐 *Lingua orig\\.:* ${lang}`;
+  if (imageUrl) {
+    await tgApi('sendPhoto', {
+      chat_id: chatId,
+      photo: imageUrl,
+      caption,
+      parse_mode: 'HTML',
+      reply_markup: replyMarkup,
+    });
+  } else {
+    await tgApi('sendMessage', {
+      chat_id: chatId,
+      text: caption,
+      parse_mode: 'HTML',
+      reply_markup: replyMarkup,
+    });
+  }
+}
 
-    const replyMarkup = {
-      inline_keyboard: [
-        [{ text: '📋 Scheda completa e Trailer', callback_data: `info_${movie.id}` }]
-      ]
-    };
+async function handleSlideNavigation(cb, sessionId, targetIndex) {
+  const chatId = String(cb.message.chat.id);
+  const messageId = cb.message.message_id;
+  const session = stateStore.getSliderSession(sessionId);
 
-    if (movie.poster_path) {
+  if (!session || !session.movies?.length) {
+    await tgApi('answerCallbackQuery', {
+      callback_query_id: cb.id,
+      text: 'Questa sessione è scaduta: rilancia il comando per aggiornare lo slider.',
+      show_alert: true,
+    });
+    return;
+  }
+
+  await tgApi('answerCallbackQuery', { callback_query_id: cb.id });
+
+  const safeIndex = ((targetIndex % session.movies.length) + session.movies.length) % session.movies.length;
+  const { caption, imageUrl, replyMarkup } = await prepareSlidePayload(session, safeIndex);
+  prefetchAdjacentSlides(session.movies, safeIndex);
+
+  const wasPhoto = Boolean(cb.message.photo?.length);
+
+  if (wasPhoto && imageUrl) {
+    await tgApi('editMessageMedia', {
+      chat_id: chatId,
+      message_id: messageId,
+      media: {
+        type: 'photo',
+        media: imageUrl,
+        caption,
+        parse_mode: 'HTML',
+      },
+      reply_markup: replyMarkup,
+    });
+  } else if (!wasPhoto && !imageUrl) {
+    await tgApi('editMessageText', {
+      chat_id: chatId,
+      message_id: messageId,
+      text: caption,
+      parse_mode: 'HTML',
+      reply_markup: replyMarkup,
+    });
+  } else {
+    // Cambio tra messaggio con foto e messaggio solo testo
+    await tgApi('deleteMessage', { chat_id: chatId, message_id: messageId });
+    if (imageUrl) {
       await tgApi('sendPhoto', {
         chat_id: chatId,
-        photo: `https://image.tmdb.org/t/p/w500${movie.poster_path}`,
+        photo: imageUrl,
         caption,
-        parse_mode: 'MarkdownV2',
+        parse_mode: 'HTML',
         reply_markup: replyMarkup,
       });
     } else {
       await tgApi('sendMessage', {
         chat_id: chatId,
         text: caption,
-        parse_mode: 'MarkdownV2',
+        parse_mode: 'HTML',
         reply_markup: replyMarkup,
       });
     }
-
-    // Pausa di 300ms per rispettare i rate limit di Telegram
-    await new Promise(r => setTimeout(r, 300));
   }
 }
 
-// --- LOGICA COMANDI /questanno E /futuro ---
+// --- SCHEDA DETTAGLIATA ---
 
-async function sendCatalogList(chatId, mode, page = 1) {
-  const today = new Date().toISOString().split('T')[0];
-  const currentYear = new Date().getFullYear();
+async function sendMovieFullDetails(chatId, movieId, region = 'GLOBAL', fallbackDate = '') {
+  const details = await tmdb.fetchMovieDetails(movieId);
+  const trailerUrl = extractTrailerUrl(details);
+  const normalizedRegion = region && region !== 'GLOBAL' ? region : null;
+  const resolvedCountry = normalizedRegion ? resolveCountry(normalizedRegion) : null;
+  const releaseDate = extractRegionalReleaseDate(details, normalizedRegion, fallbackDate);
 
-  const isFutureYears = mode === 'futuro';
-  const dateGte = isFutureYears ? `${currentYear + 1}-01-01` : today;
-  const dateLte = isFutureYears ? undefined : `${currentYear}-12-31`;
-  const sortBy = isFutureYears ? 'popularity.desc' : 'primary_release_date.asc';
+  const caption = buildDetailCaption({
+    title: getDisplayTitle(details),
+    originalTitle: details.original_title,
+    releaseDate,
+    regionLabel: resolvedCountry?.code || null,
+    statusLabel: translateStatus(details.status),
+    runtime: details.runtime,
+    voteAverage: details.vote_average || 0,
+    voteCount: details.vote_count || 0,
+    directors: extractDirectors(details),
+    studios: extractStudios(details),
+    countriesText: formatCountryList(details.production_countries),
+    overview: details.overview,
+    hasTrailer: Boolean(trailerUrl),
+  });
 
-  const data = await fetchCinemaAnimation({ dateGte, dateLte, page, sortBy });
-  const movies = (data.results || []).slice(0, 8);
+  const actionRow = [];
+  if (trailerUrl) {
+    actionRow.push({ text: '▶️ Guarda il Trailer', url: trailerUrl });
+  }
+  actionRow.push({
+    text: '🌐 Apri su TMDb',
+    url: `https://www.themoviedb.org/movie/${details.id}`,
+  });
 
-  if (!movies.length) {
+  const replyMarkup = {
+    inline_keyboard: [
+      actionRow,
+      [{ text: '✖️ Chiudi scheda', callback_data: 'close_msg' }],
+    ],
+  };
+
+  const imageUrl = getBestImageUrl(details, 'w780');
+  if (imageUrl) {
+    await tgApi('sendPhoto', {
+      chat_id: chatId,
+      photo: imageUrl,
+      caption,
+      parse_mode: 'HTML',
+      reply_markup: replyMarkup,
+    });
+  } else {
     await tgApi('sendMessage', {
       chat_id: chatId,
-      text: 'Nessun film d\'animazione trovato per questo periodo\\.',
-      parse_mode: 'MarkdownV2',
+      text: caption,
+      parse_mode: 'HTML',
+      reply_markup: replyMarkup,
+      disable_web_page_preview: true,
+    });
+  }
+}
+
+// --- COMANDI ---
+
+async function handleUsciteCommand(chatId) {
+  const today = getTodayIso();
+  const horizon = addDaysIso(NOTIFY_WINDOW_DAYS);
+  const movies = await tmdb.collectCinemaMovies({
+    dateGte: today,
+    dateLte: horizon,
+    sortBy: 'primary_release_date.asc',
+    maxResults: 30,
+  });
+
+  await sendMovieSlider({
+    chatId,
+    movies,
+    badge: `🌍 <b>USCITE AL CINEMA</b> · <i>Prossimi ${NOTIFY_WINDOW_DAYS} giorni</i>`,
+    emptyMessage:
+      `✅ Nessun film d'animazione in uscita al cinema nei prossimi ${NOTIFY_WINDOW_DAYS} giorni.`,
+  });
+}
+
+async function handleCountryReleasesCommand(chatId, country) {
+  const today = getTodayIso();
+  const movies = await tmdb.collectCinemaMovies({
+    dateGte: today,
+    region: country.code,
+    sortBy: 'release_date.asc',
+    maxResults: 35,
+  });
+
+  await sendMovieSlider({
+    chatId,
+    movies,
+    badge: `${country.flag} <b>SALE DI ${escapeHtml(country.name.toUpperCase())}</b> · <i>Tutte le uscite</i>`,
+    region: country.code,
+    regionLabel: country.code,
+    emptyMessage:
+      `${country.flag} Nessun film d'animazione trovato attualmente in uscita nelle sale in <b>${escapeHtml(country.name)}</b>.`,
+  });
+}
+
+async function handleNazioneCommand(chatId, arg) {
+  if (!arg) {
+    const buttons = POPULAR_COUNTRIES.map(c => ({
+      text: `${c.flag} ${c.name}`,
+      callback_data: `country_${c.code}`,
+    }));
+    const keyboard = [];
+    for (let i = 0; i < buttons.length; i += 2) {
+      keyboard.push(buttons.slice(i, i + 2));
+    }
+
+    await tgApi('sendMessage', {
+      chat_id: chatId,
+      text:
+        `🌍 <b>Uscite per nazione</b>\n\n` +
+        `Scrivi il comando seguito dal nome o dal codice ISO del paese:\n` +
+        `• <code>/nazione JP</code>\n` +
+        `• <code>/nazione Francia</code>\n` +
+        `• <code>/nazione Stati Uniti</code>\n\n` +
+        `<i>Oppure scegli subito una nazione qui sotto:</i>`,
+      parse_mode: 'HTML',
+      reply_markup: { inline_keyboard: keyboard },
     });
     return;
   }
 
-  const header = isFutureYears
-    ? `🔮 *Uscite al cinema dal ${currentYear + 1} in poi* \\(Pag\\. ${page}/${data.total_pages}\\)`
-    : `📅 *Uscite al cinema rimanenti nel ${currentYear}* \\(Pag\\. ${page}/${data.total_pages}\\)`;
-
-  const listText = movies.map((m, i) => {
-    const t = escapeMd(m.title || m.original_title);
-    const d = escapeMd(m.release_date || 'N/D');
-    return `${i + 1}\\. *${t}* — \`${d}\``;
-  }).join('\n');
-
-  const movieButtons = movies.map((m, i) => ({
-    text: `ℹ️ ${i + 1}`,
-    callback_data: `info_${m.id}`,
-  }));
-
-  const keyboard = [
-    movieButtons.slice(0, 4),
-    movieButtons.slice(4, 8),
-  ].filter(row => row.length > 0);
-
-  if (page < data.total_pages) {
-    keyboard.push([{ text: 'Pagina successiva ➡️', callback_data: `page_${mode}_${page + 1}` }]);
+  const country = resolveCountry(arg);
+  if (!country) {
+    await tgApi('sendMessage', {
+      chat_id: chatId,
+      text:
+        `⚠️ Nazione non riconosciuta: <code>${escapeHtml(arg)}</code>.\n` +
+        `Prova con un nome in italiano (es. <code>/nazione Giappone</code>) o un codice ISO a 2 lettere (es. <code>/nazione JP</code>).`,
+      parse_mode: 'HTML',
+    });
+    return;
   }
 
-  await tgApi('sendMessage', {
-    chat_id: chatId,
-    text: `${header}\n\n${listText}\n\n_Premi un numero per aprire la scheda completa:_`,
-    parse_mode: 'MarkdownV2',
-    reply_markup: { inline_keyboard: keyboard },
+  await handleCountryReleasesCommand(chatId, country);
+}
+
+async function handleQuestAnnoCommand(chatId) {
+  const today = getTodayIso();
+  const currentYear = new Date().getFullYear();
+  const movies = await tmdb.collectCinemaMovies({
+    dateGte: today,
+    dateLte: `${currentYear}-12-31`,
+    sortBy: 'primary_release_date.asc',
+    maxResults: 35,
+  });
+
+  await sendMovieSlider({
+    chatId,
+    movies,
+    badge: `📅 <b>USCITE RIMANENTI ${currentYear}</b>`,
+    emptyMessage: `📅 Nessun altro film d'animazione trovato per la fine del ${currentYear}.`,
   });
 }
 
-// --- SCHEDA DETTAGLIATA AL CLICK DEL PULSANTE ---
+async function handleFuturoCommand(chatId) {
+  const nextYear = new Date().getFullYear() + 1;
+  const movies = await tmdb.collectCinemaMovies({
+    dateGte: `${nextYear}-01-01`,
+    sortBy: 'popularity.desc',
+    maxResults: 35,
+  });
 
-async function sendMovieFullDetails(chatId, movieId) {
-  const m = await fetchMovieDetails(movieId);
-
-  const title = escapeMd(m.title);
-  const origTitle = m.original_title !== m.title ? `\n🇺🇸 *Titolo orig\\.:* ${escapeMd(m.original_title)}` : '';
-  const releaseDate = escapeMd(m.release_date || 'N/D');
-  const runtime = m.runtime ? `${m.runtime} min` : 'N/D';
-  const status = escapeMd(m.status || 'N/D');
-
-  const directors = (m.credits?.crew || [])
-    .filter(p => p.job === 'Director')
-    .map(p => p.name)
-    .join(', ') || 'N/D';
-
-  const studios = (m.production_companies || [])
-    .slice(0, 3)
-    .map(c => c.name)
-    .join(', ') || 'N/D';
-
-  const countries = (m.production_countries || [])
-    .map(c => c.iso_3166_1)
-    .join(', ') || 'N/D';
-
-  const videos = m.videos?.results || [];
-  const trailer =
-    videos.find(v => v.site === 'YouTube' && v.type === 'Trailer') ||
-    videos.find(v => v.site === 'YouTube');
-  const trailerLine = trailer
-    ? `\n▶️ [Guarda il Trailer su YouTube](https://www.youtube.com/watch?v=${trailer.key})`
-    : '';
-
-  const overview = m.overview
-    ? escapeMd(m.overview)
-    : '_Nessuna sinossi in italiano ancora disponibile\\._';
-
-  const text =
-    `🎬 *${title}*${origTitle}\n\n` +
-    `📅 *Uscita cinema:* ${releaseDate} \\(${status}\\)\n` +
-    `⏱️ *Durata:* ${escapeMd(runtime)}\n` +
-    `🎥 *Regia:* ${escapeMd(directors)}\n` +
-    `🏢 *Studio:* ${escapeMd(studios)}\n` +
-    `🌍 *Paese:* ${escapeMd(countries)}\n` +
-    `🔗 [Apri su TMDb](https://www.themoviedb.org/movie/${m.id})${trailerLine}\n\n` +
-    `📖 *Trama:*\n${overview}`;
-
-  await tgApi('sendMessage', {
-    chat_id: chatId,
-    text,
-    parse_mode: 'MarkdownV2',
-    disable_web_page_preview: false,
+  await sendMovieSlider({
+    chatId,
+    movies,
+    badge: `🔮 <b>ANNUNCIATI DAL ${nextYear} IN POI</b>`,
+    emptyMessage: `🔮 Nessun film d'animazione futuro trovato al momento.`,
   });
 }
 
-// --- ENDPOINT WEBHOOK ---
+async function handleNotificheCommand(chatId, arg) {
+  const normalized = arg.trim().toLowerCase();
+  if (normalized === 'italia' || normalized === 'it') {
+    stateStore.setNotifyRegion('IT');
+  } else if (normalized === 'mondo' || normalized === 'global' || normalized === 'tutto') {
+    stateStore.setNotifyRegion('GLOBAL');
+  }
+
+  const current = stateStore.getNotifyRegion();
+  const label = current === 'IT' ? '🇮🇹 Solo uscite nelle sale italiane' : '🌍 Tutto il mondo';
+
+  await tgApi('sendMessage', {
+    chat_id: chatId,
+    text:
+      `🔔 <b>Notifiche automatiche in background</b>\n\n` +
+      `• <b>Ambito attivo:</b> ${label}\n` +
+      `• <b>Finestra monitorata:</b> prossimi ${NOTIFY_WINDOW_DAYS} giorni\n` +
+      `• <b>Frequenza controllo:</b> ogni ${CHECK_INTERVAL_MINUTES} minuti\n\n` +
+      `<i>Scegli quali uscite vuoi ricevere automaticamente:</i>`,
+    parse_mode: 'HTML',
+    reply_markup: {
+      inline_keyboard: [
+        [
+          {
+            text: `${current === 'GLOBAL' ? '✅ ' : ''}🌍 Tutto il mondo`,
+            callback_data: 'notify_GLOBAL',
+          },
+          {
+            text: `${current === 'IT' ? '✅ ' : ''}🇮🇹 Solo Italia`,
+            callback_data: 'notify_IT',
+          },
+        ],
+      ],
+    },
+  });
+}
+
+async function handleComandiCommand(chatId) {
+  const notifyLabel = stateStore.getNotifyRegion() === 'IT' ? '🇮🇹 Solo Italia' : '🌍 Tutto il mondo';
+  await tgApi('sendMessage', {
+    chat_id: chatId,
+    text:
+      `🎬 <b>Animation Cinema Bot — Comandi</b>\n\n` +
+      `<blockquote>` +
+      `🎟 <b>/uscite</b> — Slider dei film d'animazione in uscita nei prossimi ${NOTIFY_WINDOW_DAYS} giorni\n` +
+      `🇮🇹 <b>/italia</b> — Tutti i film d'animazione in uscita nelle sale italiane\n` +
+      `🌍 <b>/nazione</b> <i>&lt;paese&gt;</i> — Film in uscita in una specifica nazione (es. <code>/nazione JP</code> o <code>/nazione Francia</code>)\n` +
+      `📅 <b>/questanno</b> — Slider delle uscite rimanenti nell'anno corrente\n` +
+      `🔮 <b>/futuro</b> — Film d'animazione annunciati per i prossimi anni\n` +
+      `🔔 <b>/notifiche</b> — Scegli se ricevere avvisi automatici per il mondo o solo per l'Italia (attivo: ${notifyLabel})\n` +
+      `📖 <b>/comandi</b> — Mostra questo elenco` +
+      `</blockquote>\n\n` +
+      `✨ <i>Il bot controlla automaticamente in background ogni ${CHECK_INTERVAL_MINUTES} min i nuovi film in uscita entro ${NOTIFY_WINDOW_DAYS} giorni e filtra automaticamente i titoli non leggibili in alfabeto latino.</i>`,
+    parse_mode: 'HTML',
+  });
+}
+
+// --- CONTROLLO AUTOMATICO IN BACKGROUND ---
+
+async function runBackgroundReleaseCheck() {
+  if (isCheckingBackground || !MY_CHAT_ID || !TMDB_API_KEY || !TELEGRAM_BOT_TOKEN) return;
+  isCheckingBackground = true;
+
+  try {
+    const today = getTodayIso();
+    const horizon = addDaysIso(NOTIFY_WINDOW_DAYS);
+    const notifyRegion = stateStore.getNotifyRegion();
+    const isItalyOnly = notifyRegion === 'IT';
+
+    const movies = await tmdb.collectCinemaMovies({
+      dateGte: today,
+      dateLte: horizon,
+      region: isItalyOnly ? 'IT' : undefined,
+      sortBy: isItalyOnly ? 'release_date.asc' : 'primary_release_date.asc',
+      maxResults: 40,
+      maxPages: 4,
+    });
+
+    if (!stateStore.isMonitorInitialized()) {
+      stateStore.markMonitorInitialized(movies.map(m => m.id));
+      console.log(`[Monitor] Baseline inizializzata con ${movies.length} film.`);
+      return;
+    }
+
+    const newMovies = movies.filter(m => !stateStore.hasNotified(m.id));
+    if (!newMovies.length) return;
+
+    console.log(`[Monitor] Trovati ${newMovies.length} nuovi film d'animazione in uscita.`);
+
+    for (const movie of newMovies) {
+      let details = null;
+      try {
+        details = await tmdb.fetchMovieDetails(movie.id);
+      } catch (err) {
+        console.error(`[Monitor] Dettagli falliti per ${movie.id}:`, err.message);
+      }
+
+      const regionCode = isItalyOnly ? 'IT' : null;
+      const releaseDate = extractRegionalReleaseDate(details, regionCode, movie.release_date);
+      const trailerUrl = extractTrailerUrl(details);
+
+      const caption = buildNotificationCaption({
+        title: getDisplayTitle(details || movie),
+        releaseDate,
+        studios: extractStudios(details),
+        countriesText: details ? formatCountryList(details.production_countries) : '',
+        scopeLabel: isItalyOnly ? '🇮🇹 Sale italiane' : '🌍 Cinema nel mondo',
+      });
+
+      const buttons = [
+        [
+          {
+            text: '📋 Scheda completa e Trailer',
+            callback_data: buildInfoCallbackData(movie.id, notifyRegion, releaseDate),
+          },
+        ],
+      ];
+      if (trailerUrl) {
+        buttons.push([{ text: '▶️ Guarda subito il Trailer', url: trailerUrl }]);
+      }
+
+      const imageUrl = getBestImageUrl(details || movie, 'w780');
+      const result = imageUrl
+        ? await tgApi('sendPhoto', {
+            chat_id: MY_CHAT_ID,
+            photo: imageUrl,
+            caption,
+            parse_mode: 'HTML',
+            reply_markup: { inline_keyboard: buttons },
+          })
+        : await tgApi('sendMessage', {
+            chat_id: MY_CHAT_ID,
+            text: caption,
+            parse_mode: 'HTML',
+            reply_markup: { inline_keyboard: buttons },
+          });
+
+      if (result?.ok) {
+        stateStore.markNotified(movie.id);
+      }
+
+      await new Promise(resolve => setTimeout(resolve, 400));
+    }
+  } catch (err) {
+    console.error('[Monitor] Errore durante il controllo automatico:', err);
+  } finally {
+    isCheckingBackground = false;
+  }
+}
+
+// --- WEBHOOK ---
 
 app.post('/webhook', async (req, res) => {
   res.sendStatus(200);
 
   try {
-    // 1. Click su un pulsante inline
     if (req.body?.callback_query) {
       const cb = req.body.callback_query;
-      const chatId = String(cb.message.chat.id);
+      const chatId = String(cb.message?.chat?.id || '');
       if (chatId !== MY_CHAT_ID) return;
+
+      const data = cb.data || '';
+
+      if (data === 'noop') {
+        await tgApi('answerCallbackQuery', { callback_query_id: cb.id });
+        return;
+      }
+
+      if (data.startsWith('slide_')) {
+        const [, sessionId, idxStr] = data.split('_');
+        await handleSlideNavigation(cb, sessionId, parseInt(idxStr, 10));
+        return;
+      }
 
       await tgApi('answerCallbackQuery', { callback_query_id: cb.id });
 
-      const data = cb.data || '';
       if (data.startsWith('info_')) {
-        await sendMovieFullDetails(chatId, data.replace('info_', ''));
-      } else if (data.startsWith('page_')) {
-        const [, mode, pageStr] = data.split('_');
-        await sendCatalogList(chatId, mode, parseInt(pageStr, 10));
+        const [, movieId, region = 'GLOBAL', fallbackDate = ''] = data.split('_');
+        await sendMovieFullDetails(chatId, movieId, region, fallbackDate);
+      } else if (data.startsWith('country_')) {
+        const code = data.replace('country_', '');
+        const country = resolveCountry(code);
+        if (country) await handleCountryReleasesCommand(chatId, country);
+      } else if (data.startsWith('notify_')) {
+        const mode = data.replace('notify_', '');
+        const updated = stateStore.setNotifyRegion(mode);
+        const label = updated === 'IT' ? '🇮🇹 Solo uscite nelle sale italiane' : '🌍 Tutto il mondo';
+        await tgApi('editMessageText', {
+          chat_id: chatId,
+          message_id: cb.message.message_id,
+          text:
+            `🔔 <b>Notifiche automatiche aggiornate!</b>\n\n` +
+            `• <b>Ambito attivo:</b> ${label}\n` +
+            `• <b>Finestra monitorata:</b> prossimi ${NOTIFY_WINDOW_DAYS} giorni\n` +
+            `• <b>Frequenza controllo:</b> ogni ${CHECK_INTERVAL_MINUTES} minuti`,
+          parse_mode: 'HTML',
+          reply_markup: {
+            inline_keyboard: [
+              [
+                {
+                  text: `${updated === 'GLOBAL' ? '✅ ' : ''}🌍 Tutto il mondo`,
+                  callback_data: 'notify_GLOBAL',
+                },
+                {
+                  text: `${updated === 'IT' ? '✅ ' : ''}🇮🇹 Solo Italia`,
+                  callback_data: 'notify_IT',
+                },
+              ],
+            ],
+          },
+        });
+      } else if (data === 'close_msg') {
+        await tgApi('deleteMessage', {
+          chat_id: chatId,
+          message_id: cb.message.message_id,
+        });
       }
       return;
     }
 
-    // 2. Comandi testuali
     const message = req.body?.message;
     if (!message?.text) return;
 
     const chatId = String(message.chat.id);
     if (chatId !== MY_CHAT_ID) return;
 
-    const text = message.text.trim().toLowerCase();
+    const rawText = message.text.trim();
+    const [rawCmd, ...argParts] = rawText.split(/\s+/);
+    const cmd = rawCmd.split('@')[0].toLowerCase();
+    const arg = argParts.join(' ').trim();
 
-    if (text.startsWith('/uscite')) {
-      const forceAll = text.includes('tutto');
-      await checkUpcomingReleasesOnDemand(chatId, forceAll);
-    } else if (text.startsWith('/questanno')) {
-      await sendCatalogList(chatId, 'questanno', 1);
-    } else if (text.startsWith('/futuro')) {
-      await sendCatalogList(chatId, 'futuro', 1);
+    if (cmd === '/uscite') {
+      await handleUsciteCommand(chatId);
+    } else if (cmd === '/italia') {
+      const italy = resolveCountry('IT');
+      await handleCountryReleasesCommand(chatId, italy);
+    } else if (cmd === '/nazione') {
+      await handleNazioneCommand(chatId, arg);
+    } else if (cmd === '/questanno') {
+      await handleQuestAnnoCommand(chatId);
+    } else if (cmd === '/futuro') {
+      await handleFuturoCommand(chatId);
+    } else if (cmd === '/notifiche') {
+      await handleNotificheCommand(chatId, arg);
     } else {
-      await tgApi('sendMessage', {
-        chat_id: chatId,
-        text:
-          `*Comandi disponibili:*\n\n` +
-          `• \`/uscite\` — Controlla subito i nuovi film d'animazione in arrivo al cinema \\(usa \`/uscite tutto\` per rivederli tutti\\)\n` +
-          `• \`/questanno\` — Elenco completo delle uscite rimanenti nell'anno corrente\n` +
-          `• \`/futuro\` — Film annunciati al cinema per i prossimi anni`,
-        parse_mode: 'MarkdownV2',
-      });
+      await handleComandiCommand(chatId);
     }
   } catch (err) {
     console.error('Errore webhook:', err);
@@ -314,10 +677,38 @@ app.get('/health', (_req, res) => res.status(200).send('OK'));
 
 // --- AVVIO SERVER ---
 
+async function registerBotCommands() {
+  if (!TELEGRAM_BOT_TOKEN) return;
+  await tgApi('setMyCommands', {
+    commands: [
+      { command: 'uscite', description: `Slider uscite cinema (prossimi ${NOTIFY_WINDOW_DAYS} giorni)` },
+      { command: 'italia', description: 'Film d’animazione in uscita nelle sale italiane' },
+      { command: 'nazione', description: 'Film in uscita per nazione (es. /nazione JP)' },
+      { command: 'questanno', description: 'Uscite al cinema rimanenti quest’anno' },
+      { command: 'futuro', description: 'Film d’animazione annunciati per i prossimi anni' },
+      { command: 'notifiche', description: 'Imposta notifiche automatiche (Mondo / Italia)' },
+      { command: 'comandi', description: 'Mostra la guida completa dei comandi' },
+    ],
+  });
+}
+
 app.listen(PORT, async () => {
   console.log(`Server attivo sulla porta ${PORT}`);
-  if (PUBLIC_URL) {
+
+  if (TELEGRAM_BOT_TOKEN) {
+    await registerBotCommands();
+  }
+
+  if (PUBLIC_URL && TELEGRAM_BOT_TOKEN) {
     const hook = await tgApi('setWebhook', { url: `${PUBLIC_URL}/webhook` });
     console.log('Webhook registrato:', hook);
   }
+
+  const intervalMs = Math.max(15, CHECK_INTERVAL_MINUTES) * 60 * 1000;
+  setTimeout(() => {
+    runBackgroundReleaseCheck();
+  }, 8000);
+  setInterval(() => {
+    runBackgroundReleaseCheck();
+  }, intervalMs);
 });
