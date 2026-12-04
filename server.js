@@ -1,7 +1,12 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import express from 'express';
-import { POPULAR_COUNTRIES, formatCountryList, resolveCountry } from './src/countries.js';
+import {
+  POPULAR_COUNTRIES,
+  formatCountryCodes,
+  formatCountryList,
+  resolveCountry,
+} from './src/countries.js';
 import {
   addDaysIso,
   buildDetailCaption,
@@ -16,6 +21,8 @@ import {
   createTmdbClient,
   extractDirectors,
   extractRegionalReleaseDate,
+  extractReleaseInfo,
+  extractReleasedCountries,
   extractStudios,
   extractTrailerUrl,
   getBestImageUrl,
@@ -182,6 +189,9 @@ async function prepareSlidePayload(session, index) {
     effectiveRegion,
     movie.releaseDate || movie.release_date,
   );
+  const { modeLabel, streamingText } = details
+    ? extractReleaseInfo(details, effectiveRegion)
+    : { modeLabel: '', streamingText: '' };
 
   const caption = buildSlideCaption({
     badge: session.badge,
@@ -190,6 +200,8 @@ async function prepareSlidePayload(session, index) {
     releaseDate,
     studios: extractStudios(details),
     countriesText: details ? formatCountryList(details.production_countries) : '',
+    modeLabel,
+    streamingText,
     regionLabel: movie.region || session.regionLabel,
   });
 
@@ -450,6 +462,7 @@ async function sendMovieFullDetails(chatId, movieId, region = 'GLOBAL', fallback
   const normalizedRegion = region && region !== 'GLOBAL' ? region : null;
   const resolvedCountry = normalizedRegion ? resolveCountry(normalizedRegion) : null;
   const releaseDate = extractRegionalReleaseDate(details, normalizedRegion, fallbackDate);
+  const { modeLabel, streamingText } = extractReleaseInfo(details, normalizedRegion);
 
   const caption = buildDetailCaption({
     title: getDisplayTitle(details),
@@ -463,6 +476,8 @@ async function sendMovieFullDetails(chatId, movieId, region = 'GLOBAL', fallback
     directors: extractDirectors(details),
     studios: extractStudios(details),
     countriesText: formatCountryList(details.production_countries),
+    modeLabel,
+    streamingText,
     overview: details.overview,
     hasTrailer: Boolean(trailerUrl),
   });
@@ -491,6 +506,18 @@ async function sendMovieFullDetails(chatId, movieId, region = 'GLOBAL', fallback
 
 // --- COMANDI ---
 
+function buildCountryButtonsKeyboard(callbackPrefix) {
+  const buttons = POPULAR_COUNTRIES.map(c => ({
+    text: `${c.flag} ${c.name}`,
+    callback_data: `${callbackPrefix}_${c.code}`,
+  }));
+  const keyboard = [];
+  for (let i = 0; i < buttons.length; i += 2) {
+    keyboard.push(buttons.slice(i, i + 2));
+  }
+  return { inline_keyboard: keyboard };
+}
+
 async function handleUsciteCommand(chatId) {
   const today = getTodayIso();
   const horizon = addDaysIso(NOTIFY_WINDOW_DAYS);
@@ -504,9 +531,9 @@ async function handleUsciteCommand(chatId) {
   await sendMovieSlider({
     chatId,
     movies,
-    badge: `🌍 <b>USCITE AL CINEMA</b> · <i>Prossimi ${NOTIFY_WINDOW_DAYS} giorni</i>`,
+    badge: `🌍 <b>USCITE CINEMA & STREAMING</b> · <i>Prossimi ${NOTIFY_WINDOW_DAYS} giorni</i>`,
     emptyMessage:
-      `✅ Nessun film d'animazione in uscita al cinema nei prossimi ${NOTIFY_WINDOW_DAYS} giorni.`,
+      `✅ Nessun film d'animazione in uscita al cinema o in streaming nei prossimi ${NOTIFY_WINDOW_DAYS} giorni.`,
   });
 }
 
@@ -522,25 +549,106 @@ async function handleCountryReleasesCommand(chatId, country) {
   await sendMovieSlider({
     chatId,
     movies,
-    badge: `${country.flag} <b>SALE DI ${escapeHtml(country.name.toUpperCase())}</b> · <i>Tutte le uscite</i>`,
+    badge: `${country.flag} <b>USCITE IN ${escapeHtml(country.name.toUpperCase())}</b> · <i>Cinema & Streaming</i>`,
     region: country.code,
     regionLabel: country.code,
     emptyMessage:
-      `${country.flag} Nessun film d'animazione trovato attualmente in uscita nelle sale in <b>${escapeHtml(country.name)}</b>.`,
+      `${country.flag} Nessun film d'animazione trovato attualmente in uscita (cinema o streaming) in <b>${escapeHtml(country.name)}</b>.`,
   });
+}
+
+async function sendTodayReleases(chatId, country = null) {
+  const today = getTodayIso();
+  const candidates = await tmdb.collectCinemaMovies({
+    dateGte: today,
+    dateLte: today,
+    region: country?.code || undefined,
+    sortBy: country ? 'release_date.asc' : 'primary_release_date.asc',
+    maxResults: 30,
+    maxPages: 3,
+  });
+
+  let movies = candidates;
+  if (country && candidates.length) {
+    const verified = await Promise.all(
+      candidates.map(async m => {
+        try {
+          const details = await tmdb.fetchMovieDetails(m.id);
+          const regionalDate = extractRegionalReleaseDate(details, country.code, m.release_date);
+          return regionalDate === today ? m : null;
+        } catch {
+          return m.release_date === today ? m : null;
+        }
+      }),
+    );
+    movies = verified.filter(Boolean);
+  }
+
+  if (country) {
+    await sendMovieSlider({
+      chatId,
+      movies,
+      badge: `${country.flag} <b>IN USCITA OGGI · ${escapeHtml(country.name.toUpperCase())}</b>`,
+      region: country.code,
+      regionLabel: country.code,
+      emptyMessage:
+        `${country.flag} Nessun film d'animazione in uscita oggi in <b>${escapeHtml(country.name)}</b> (né al cinema né in streaming).`,
+    });
+    return;
+  }
+
+  await sendMovieSlider({
+    chatId,
+    movies,
+    badge: `📅 <b>IN USCITA OGGI</b> · <i>Cinema & Streaming</i>`,
+    emptyMessage:
+      `📅 Nessun film d'animazione in uscita oggi nel mondo (né al cinema né in streaming).`,
+  });
+}
+
+async function handleOggiCommand(chatId, rawArg) {
+  const cleaned = String(rawArg || '').trim();
+  if (!cleaned) {
+    await sendTodayReleases(chatId, null);
+    return;
+  }
+
+  const lower = cleaned.toLowerCase();
+  if (lower === 'ita' || lower === 'italia' || lower === 'it') {
+    await sendTodayReleases(chatId, resolveCountry('IT'));
+    return;
+  }
+
+  if (lower === 'nazione') {
+    await tgApi('sendMessage', {
+      chat_id: chatId,
+      text:
+        `📅 <b>Uscite di oggi per nazione</b>\n\n` +
+        `Scrivi <code>/oggi</code> seguito dal paese o dal codice ISO (es. <code>/oggi ita</code>, <code>/oggi JP</code>, <code>/oggi Francia</code>), oppure scegli qui sotto:`,
+      parse_mode: 'HTML',
+      reply_markup: buildCountryButtonsKeyboard('todaycountry'),
+    });
+    return;
+  }
+
+  const countryQuery = lower.startsWith('nazione ') ? cleaned.slice(8).trim() : cleaned;
+  const country = resolveCountry(countryQuery);
+  if (!country) {
+    await tgApi('sendMessage', {
+      chat_id: chatId,
+      text:
+        `⚠️ Nazione non riconosciuta: <code>${escapeHtml(countryQuery)}</code>.\n` +
+        `Prova con <code>/oggi ita</code>, <code>/oggi JP</code> o <code>/oggi Francia</code>.`,
+      parse_mode: 'HTML',
+    });
+    return;
+  }
+
+  await sendTodayReleases(chatId, country);
 }
 
 async function handleNazioneCommand(chatId, arg) {
   if (!arg) {
-    const buttons = POPULAR_COUNTRIES.map(c => ({
-      text: `${c.flag} ${c.name}`,
-      callback_data: `country_${c.code}`,
-    }));
-    const keyboard = [];
-    for (let i = 0; i < buttons.length; i += 2) {
-      keyboard.push(buttons.slice(i, i + 2));
-    }
-
     await tgApi('sendMessage', {
       chat_id: chatId,
       text:
@@ -551,7 +659,7 @@ async function handleNazioneCommand(chatId, arg) {
         `• <code>/nazione Stati Uniti</code>\n\n` +
         `<i>Oppure scegli subito una nazione qui sotto:</i>`,
       parse_mode: 'HTML',
-      reply_markup: { inline_keyboard: keyboard },
+      reply_markup: buildCountryButtonsKeyboard('country'),
     });
     return;
   }
@@ -771,17 +879,20 @@ async function handleComandiCommand(chatId) {
     text:
       `🎬 <b>Animation Cinema Bot — Comandi</b>\n\n` +
       `<blockquote>` +
-      `🎟 <b>/uscite</b> — Slider dei film d'animazione in uscita nei prossimi ${NOTIFY_WINDOW_DAYS} giorni\n` +
-      `🇮🇹 <b>/italia</b> — Tutti i film d'animazione in uscita nelle sale italiane\n` +
-      `🌍 <b>/nazione</b> <i>&lt;paese&gt;</i> — Film in uscita in una specifica nazione (es. <code>/nazione JP</code> o <code>/nazione Francia</code>)\n` +
-      `📅 <b>/questanno</b> — Slider delle uscite rimanenti nell'anno corrente\n` +
+      `🎟 <b>/uscite</b> — Slider uscite (cinema e streaming) nei prossimi ${NOTIFY_WINDOW_DAYS} giorni\n` +
+      `📅 <b>/oggi</b> — Film in uscita oggi nel mondo\n` +
+      `🇮🇹 <b>/oggi ita</b> — Film in uscita oggi in Italia (cinema o streaming)\n` +
+      `🌐 <b>/oggi</b> <i>&lt;paese&gt;</i> — Film in uscita oggi nella nazione indicata (es. <code>/oggi JP</code>)\n` +
+      `🇮🇹 <b>/italia</b> — Tutte le uscite future in Italia (cinema e streaming)\n` +
+      `🌍 <b>/nazione</b> <i>&lt;paese&gt;</i> — Tutte le uscite per nazione (es. <code>/nazione JP</code>)\n` +
+      `📆 <b>/questanno</b> — Slider delle uscite rimanenti nell'anno corrente\n` +
       `🔮 <b>/futuro</b> — Film d'animazione annunciati per i prossimi anni\n` +
       `⭐ <b>/collezione</b> — I tuoi film salvati (con notifica il giorno d'uscita)\n` +
       `🔔 <b>/notifiche</b> — Imposta avvisi automatici Mondo o Solo Italia (attivo: ${notifyLabel})\n` +
       `🧹 <b>/pulisci</b> — Pulisce i messaggi recenti della chat (ultime 48h)\n` +
       `📖 <b>/comandi</b> — Mostra questo elenco` +
       `</blockquote>\n\n` +
-      `✨ <i>Il bot controlla automaticamente ogni ${CHECK_INTERVAL_MINUTES} min sia i nuovi film in arrivo entro ${NOTIFY_WINDOW_DAYS} giorni sia i film che escono proprio oggi al cinema.</i>`,
+      `✨ <i>Il bot controlla automaticamente ogni ${CHECK_INTERVAL_MINUTES} min sia i nuovi film in arrivo (cinema e streaming) entro ${NOTIFY_WINDOW_DAYS} giorni sia quelli in uscita oggi.</i>`,
     parse_mode: 'HTML',
   });
 }
@@ -810,12 +921,20 @@ async function sendMovieAlert({
     movie?.releaseDate || movie?.release_date,
   );
   const trailerUrl = extractTrailerUrl(details);
+  const releasedCountries =
+    isReleaseDay && details ? extractReleasedCountries(details, getTodayIso()) : [];
+  const { modeLabel, streamingText } = details
+    ? extractReleaseInfo(details, regionCode)
+    : { modeLabel: '', streamingText: '' };
 
   const caption = buildNotificationCaption({
     title: getDisplayTitle(details || movie),
     releaseDate,
     studios: extractStudios(details),
     countriesText: details ? formatCountryList(details.production_countries) : '',
+    releasedInText: formatCountryCodes(releasedCountries),
+    modeLabel,
+    streamingText,
     scopeLabel,
     isReleaseDay,
     isCollection,
@@ -1026,6 +1145,10 @@ app.post('/webhook', async (req, res) => {
         const code = data.replace('country_', '');
         const country = resolveCountry(code);
         if (country) await handleCountryReleasesCommand(chatId, country);
+      } else if (data.startsWith('todaycountry_')) {
+        const code = data.replace('todaycountry_', '');
+        const country = resolveCountry(code);
+        if (country) await sendTodayReleases(chatId, country);
       } else if (data.startsWith('notify_')) {
         const mode = data.replace('notify_', '');
         const updated = stateStore.setNotifyRegion(mode);
@@ -1078,6 +1201,10 @@ app.post('/webhook', async (req, res) => {
 
     if (cmd === '/uscite') {
       await handleUsciteCommand(chatId);
+    } else if (cmd === '/oggi') {
+      await handleOggiCommand(chatId, arg);
+    } else if (cmd === '/oggi_ita') {
+      await handleOggiCommand(chatId, 'ita');
     } else if (cmd === '/italia') {
       const italy = resolveCountry('IT');
       await handleCountryReleasesCommand(chatId, italy);
@@ -1109,13 +1236,14 @@ async function registerBotCommands() {
   if (!TELEGRAM_BOT_TOKEN) return;
   await tgApi('setMyCommands', {
     commands: [
-      { command: 'uscite', description: `Slider uscite cinema (prossimi ${NOTIFY_WINDOW_DAYS} giorni)` },
-      { command: 'italia', description: 'Film d’animazione in uscita nelle sale italiane' },
-      { command: 'nazione', description: 'Film in uscita per nazione (es. /nazione JP)' },
-      { command: 'questanno', description: 'Uscite al cinema rimanenti quest’anno' },
-      { command: 'futuro', description: 'Film d’animazione annunciati per i prossimi anni' },
+      { command: 'uscite', description: `Uscite cinema & streaming (prossimi ${NOTIFY_WINDOW_DAYS} giorni)` },
+      { command: 'oggi', description: 'Film in uscita oggi (es. /oggi, /oggi ita, /oggi JP)' },
+      { command: 'italia', description: 'Tutte le uscite in Italia (cinema e streaming)' },
+      { command: 'nazione', description: 'Uscite per nazione (es. /nazione JP)' },
+      { command: 'questanno', description: 'Uscite rimanenti quest’anno' },
+      { command: 'futuro', description: 'Film annunciati per i prossimi anni' },
       { command: 'collezione', description: 'I tuoi film salvati con avviso all’uscita' },
-      { command: 'notifiche', description: 'Imposta notifiche automatiche (Mondo / Italia)' },
+      { command: 'notifiche', description: 'Notifiche automatiche (Mondo / Italia)' },
       { command: 'pulisci', description: 'Pulisce i messaggi recenti della chat' },
       { command: 'comandi', description: 'Mostra la guida completa dei comandi' },
     ],

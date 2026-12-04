@@ -139,21 +139,32 @@ export function resolveCountry(rawInput) {
   };
 }
 
+export function formatIsoCodeWithFlag(isoCode, fallbackName = '') {
+  const code = String(isoCode || '').trim().toUpperCase();
+  if (!code) return fallbackName || 'N/D';
+  const flag = countryCodeToFlag(code);
+  let name = fallbackName || code;
+  try {
+    name = regionNamesIt.of(code) || fallbackName || code;
+  } catch {
+    name = fallbackName || code;
+  }
+  return `${flag} ${name}`;
+}
+
 export function formatCountryList(productionCountries) {
   if (!Array.isArray(productionCountries) || productionCountries.length === 0) {
     return 'N/D';
   }
   return productionCountries
     .slice(0, 3)
-    .map(c => {
-      const flag = countryCodeToFlag(c.iso_3166_1);
-      let name = c.name;
-      try {
-        name = regionNamesIt.of(c.iso_3166_1) || c.name || c.iso_3166_1;
-      } catch {
-        name = c.name || c.iso_3166_1;
-      }
-      return `${flag} ${name}`;
-    })
+    .map(c => formatIsoCodeWithFlag(c.iso_3166_1, c.name))
     .join(', ');
+}
+
+export function formatCountryCodes(codes, maxItems = 5) {
+  if (!Array.isArray(codes) || codes.length === 0) return '';
+  const shown = codes.slice(0, maxItems).map(code => formatIsoCodeWithFlag(code));
+  const extra = codes.length - shown.length;
+  return extra > 0 ? `${shown.join(', ')} (+ altri ${extra})` : shown.join(', ');
 }

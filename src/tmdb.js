@@ -24,7 +24,7 @@ export function createTmdbClient(apiKey, fetchImpl = fetch) {
     const url = new URL('https://api.themoviedb.org/3/discover/movie');
     url.searchParams.set('api_key', apiKey);
     url.searchParams.set('with_genres', '16'); // Esclusivamente Animazione
-    url.searchParams.set('with_release_type', '2|3'); // Solo uscita nelle sale
+    url.searchParams.set('with_release_type', '2|3|4'); // Cinema (2,3) + Streaming/Digitale (4)
     url.searchParams.set('with_runtime.gte', '45'); // Esclude cortometraggi
     url.searchParams.set('include_adult', 'false');
     url.searchParams.set('language', 'it-IT');
@@ -107,7 +107,7 @@ export function createTmdbClient(apiKey, fetchImpl = fetch) {
     const url = new URL(`https://api.themoviedb.org/3/movie/${movieId}`);
     url.searchParams.set('api_key', apiKey);
     url.searchParams.set('language', 'it-IT');
-    url.searchParams.set('append_to_response', 'credits,videos,release_dates');
+    url.searchParams.set('append_to_response', 'credits,videos,release_dates,watch/providers');
     url.searchParams.set('include_video_language', 'it,en,null');
 
     const res = await fetchImpl(url);
@@ -167,17 +167,135 @@ export function extractRegionalReleaseDate(details, region, fallbackDate) {
     r => r.iso_3166_1 === region,
   );
   if (regionalEntry?.release_dates?.length) {
-    const theatrical = regionalEntry.release_dates
-      .filter(d => (d.type === 2 || d.type === 3) && d.release_date)
+    const theatricalOrDigital = regionalEntry.release_dates
+      .filter(d => (d.type === 2 || d.type === 3 || d.type === 4) && d.release_date)
       .map(d => d.release_date.slice(0, 10))
       .sort();
-    if (theatrical.length) {
+    if (theatricalOrDigital.length) {
       const today = new Date().toISOString().slice(0, 10);
-      return theatrical.find(d => d >= today) || theatrical[theatrical.length - 1];
+      return theatricalOrDigital.find(d => d >= today) || theatricalOrDigital[theatricalOrDigital.length - 1];
     }
   }
 
   return fallbackDate || details?.release_date || null;
+}
+
+export function extractReleasedCountries(details, targetDate = new Date().toISOString().slice(0, 10)) {
+  const results = details?.release_dates?.results || [];
+  const exactToday = [];
+  const earlier = [];
+
+  for (const entry of results) {
+    const code = entry?.iso_3166_1;
+    if (!code) continue;
+    const dates = (entry.release_dates || [])
+      .filter(d => (d.type === 2 || d.type === 3 || d.type === 4) && d.release_date)
+      .map(d => d.release_date.slice(0, 10))
+      .filter(d => d <= targetDate);
+
+    if (!dates.length) continue;
+    if (dates.includes(targetDate)) {
+      exactToday.push(code);
+    } else {
+      earlier.push(code);
+    }
+  }
+
+  const prioritizeItaly = list =>
+    list.sort((a, b) => (a === 'IT' ? -1 : b === 'IT' ? 1 : 0));
+
+  return [...new Set([...prioritizeItaly(exactToday), ...prioritizeItaly(earlier)])];
+}
+
+export function extractReleaseInfo(details, region = null) {
+  const releaseResults = details?.release_dates?.results || [];
+  const normalizedRegion = region && region !== 'GLOBAL' ? region : null;
+
+  const regionalEntries = normalizedRegion
+    ? releaseResults.filter(r => r.iso_3166_1 === normalizedRegion)
+    : [];
+  const entriesToCheck = regionalEntries.length ? regionalEntries : releaseResults;
+
+  let hasCinema = false;
+  let hasDigital = false;
+  const digitalNotes = [];
+
+  for (const entry of entriesToCheck) {
+    for (const d of entry.release_dates || []) {
+      if (d.type === 2 || d.type === 3) hasCinema = true;
+      if (d.type === 4) {
+        hasDigital = true;
+        const note = String(d.note || '').trim();
+        if (note && !/^(digital|vod|web|premiere|limited|theatrical)$/i.test(note)) {
+          if (!digitalNotes.includes(note)) digitalNotes.push(note);
+        }
+      }
+    }
+  }
+
+  const providersByRegion = details?.['watch/providers']?.results || {};
+  const candidateKeys = normalizedRegion
+    ? [normalizedRegion]
+    : ['IT', 'US', ...Object.keys(providersByRegion)];
+
+  let providerEntry = null;
+  for (const key of candidateKeys) {
+    const p = providersByRegion[key];
+    if (p && (p.flatrate?.length || p.free?.length || p.ads?.length || p.rent?.length || p.buy?.length)) {
+      providerEntry = p;
+      break;
+    }
+  }
+
+  const streamList = [];
+  for (const bucket of [providerEntry?.flatrate, providerEntry?.free, providerEntry?.ads]) {
+    for (const p of bucket || []) {
+      if (p?.provider_name && !streamList.includes(p.provider_name)) {
+        streamList.push(p.provider_name);
+      }
+    }
+  }
+
+  const rentBuyList = [];
+  if (!streamList.length) {
+    for (const bucket of [providerEntry?.rent, providerEntry?.buy]) {
+      for (const p of bucket || []) {
+        if (p?.provider_name && !rentBuyList.includes(p.provider_name)) {
+          rentBuyList.push(p.provider_name);
+        }
+      }
+    }
+  }
+
+  const hasStreaming = hasDigital || streamList.length > 0 || rentBuyList.length > 0;
+  let modeLabel = '';
+  if (hasCinema && hasStreaming) {
+    modeLabel = 'Cinema + Streaming';
+  } else if (hasStreaming) {
+    modeLabel = 'Solo Streaming';
+  } else if (hasCinema) {
+    modeLabel = 'Solo Cinema';
+  }
+
+  let streamingText = '';
+  if (streamList.length > 0) {
+    const shown = streamList.slice(0, 4);
+    const extra = streamList.length - shown.length;
+    streamingText = extra > 0 ? `${shown.join(', ')} (+ altri ${extra})` : shown.join(', ');
+  } else if (digitalNotes.length > 0) {
+    streamingText = digitalNotes.slice(0, 3).join(', ');
+  } else if (rentBuyList.length > 0) {
+    streamingText = `${rentBuyList.slice(0, 3).join(', ')} (noleggio/acquisto)`;
+  } else if (hasDigital) {
+    streamingText = 'Disponibile in digitale (piattaforma non elencata su TMDb)';
+  }
+
+  return {
+    hasCinema,
+    hasStreaming,
+    modeLabel,
+    streamingText,
+  };
 }
 
 export function translateStatus(status) {

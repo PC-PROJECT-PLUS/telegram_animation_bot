@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { resolveCountry } from '../src/countries.js';
+import { formatCountryCodes, resolveCountry } from '../src/countries.js';
 import {
   buildDetailCaption,
   buildNotificationCaption,
@@ -16,6 +16,8 @@ import { createStateStore } from '../src/state.js';
 import {
   createTmdbClient,
   extractRegionalReleaseDate,
+  extractReleaseInfo,
+  extractReleasedCountries,
   extractTrailerUrl,
 } from '../src/tmdb.js';
 
@@ -87,12 +89,16 @@ test('buildSlideCaption include titolo, data leggibile e studio', () => {
     releaseDate: '2026-12-25',
     studios: 'Pixar',
     countriesText: '🇺🇸 Stati Uniti',
+    modeLabel: 'Cinema + Streaming',
+    streamingText: 'Disney Plus',
     regionLabel: 'IT',
   });
 
   assert.ok(caption.includes('Inside Out 3'));
   assert.ok(caption.includes('25 dicembre 2026'));
   assert.ok(caption.includes('Pixar'));
+  assert.ok(caption.includes('Cinema + Streaming'));
+  assert.ok(caption.includes('Disney Plus'));
   assert.ok(caption.includes('<blockquote>'));
 });
 
@@ -133,10 +139,13 @@ test('buildNotificationCaption distingue anteprima, giorno uscita e collezione',
     releaseDate: '2026-12-04',
     studios: 'Pixar',
     countriesText: '🇺🇸 Stati Uniti',
+    releasedInText: '🇮🇹 Italia, 🇫🇷 Francia',
     scopeLabel: '🌍 Cinema nel mondo',
     isReleaseDay: true,
   });
   assert.ok(releaseDayCaption.includes('ESCE OGGI AL CINEMA'));
+  assert.ok(releaseDayCaption.includes('Uscito in:'));
+  assert.ok(releaseDayCaption.includes('🇮🇹 Italia, 🇫🇷 Francia'));
 
   const collectionCaption = buildNotificationCaption({
     title: 'Film Salvato',
@@ -148,27 +157,107 @@ test('buildNotificationCaption distingue anteprima, giorno uscita e collezione',
     isCollection: true,
   });
   assert.ok(collectionCaption.includes('TUA COLLEZIONE'));
+
+  const streamingCaption = buildNotificationCaption({
+    title: 'Film Netflix',
+    releaseDate: '2026-12-04',
+    studios: 'Sony Pictures Animation',
+    modeLabel: 'Solo Streaming',
+    streamingText: 'Netflix',
+    isReleaseDay: true,
+  });
+  assert.ok(streamingCaption.includes('ESCE OGGI IN STREAMING'));
+  assert.ok(streamingCaption.includes('Netflix'));
+});
+
+test('extractReleaseInfo rileva Cinema, Streaming e piattaforme da watch/providers e note', () => {
+  const bothDetails = {
+    release_dates: {
+      results: [
+        {
+          iso_3166_1: 'IT',
+          release_dates: [
+            { type: 3, release_date: '2026-12-04T00:00:00Z' },
+            { type: 4, release_date: '2026-12-04T00:00:00Z', note: 'Prime Video' },
+          ],
+        },
+      ],
+    },
+    'watch/providers': {
+      results: {
+        IT: {
+          flatrate: [{ provider_name: 'Netflix' }, { provider_name: 'Amazon Prime Video' }],
+        },
+      },
+    },
+  };
+
+  assert.deepEqual(extractReleaseInfo(bothDetails, 'IT'), {
+    hasCinema: true,
+    hasStreaming: true,
+    modeLabel: 'Cinema + Streaming',
+    streamingText: 'Netflix, Amazon Prime Video',
+  });
+
+  const streamingOnlyNote = {
+    release_dates: {
+      results: [
+        {
+          iso_3166_1: 'IT',
+          release_dates: [{ type: 4, release_date: '2026-12-10T00:00:00Z', note: 'Disney+' }],
+        },
+      ],
+    },
+  };
+
+  assert.deepEqual(extractReleaseInfo(streamingOnlyNote, 'IT'), {
+    hasCinema: false,
+    hasStreaming: true,
+    modeLabel: 'Solo Streaming',
+    streamingText: 'Disney+',
+  });
+});
+
+test('extractReleasedCountries e formatCountryCodes estraggono i paesi di uscita in sala', () => {
+  const details = {
+    release_dates: {
+      results: [
+        { iso_3166_1: 'US', release_dates: [{ type: 3, release_date: '2026-12-04T00:00:00Z' }] },
+        { iso_3166_1: 'IT', release_dates: [{ type: 3, release_date: '2026-12-04T00:00:00Z' }] },
+        { iso_3166_1: 'JP', release_dates: [{ type: 3, release_date: '2026-11-20T00:00:00Z' }] },
+        { iso_3166_1: 'ES', release_dates: [{ type: 3, release_date: '2026-12-25T00:00:00Z' }] }, // futuro
+      ],
+    },
+  };
+
+  const codes = extractReleasedCountries(details, '2026-12-04');
+  assert.deepEqual(codes, ['IT', 'US', 'JP']);
+  assert.equal(formatCountryCodes(codes, 2), '🇮🇹 Italia, 🇺🇸 Stati Uniti (+ altri 1)');
 });
 
 test('createTmdbClient filtra titoli illeggibili ed estrae date regionali e trailer', async () => {
-  const mockFetch = async () => ({
-    ok: true,
-    json: async () => ({
-      total_pages: 1,
-      results: [
-        { id: 1, title: 'Il gatto con gli stivali', release_date: '2026-12-20' },
-        { id: 2, title: '사랑의 하츄핑', release_date: '2026-12-21' },
-        { id: 2, title: '\uc0ac\ub791\uc758 \ud558\uce04\ud551', release_date: '2026-12-21' },
-        { id: 3, title: 'Fuori finestra', release_date: '2025-01-01' },
-      ],
-    }),
-  });
+  let capturedUrl = '';
+  const mockFetch = async url => {
+    capturedUrl = String(url);
+    return {
+      ok: true,
+      json: async () => ({
+        total_pages: 1,
+        results: [
+          { id: 1, title: 'Il gatto con gli stivali', release_date: '2026-12-20' },
+          { id: 2, title: '\uc0ac\ub791\uc758 \ud558\uce04\ud551', release_date: '2026-12-21' },
+          { id: 3, title: 'Fuori finestra', release_date: '2025-01-01' },
+        ],
+      }),
+    };
+  };
 
   const client = createTmdbClient('fake-key', mockFetch);
   const globalMovies = await client.collectCinemaMovies({
     dateGte: '2026-12-01',
     dateLte: '2026-12-31',
   });
+  assert.ok(capturedUrl.includes('with_release_type=2%7C3%7C4'));
   assert.equal(globalMovies.length, 1);
   assert.equal(globalMovies[0].id, 1);
 

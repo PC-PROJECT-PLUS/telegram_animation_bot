@@ -95,6 +95,15 @@ export function truncateText(text, maxLength) {
   return `${cut.trimEnd()}…`;
 }
 
+function appendDistributionLines(lines, modeLabel, streamingText) {
+  if (modeLabel) {
+    lines.push(`🎭 <b>Distribuzione:</b> ${escapeHtml(modeLabel)}`);
+  }
+  if (streamingText) {
+    lines.push(`📺 <b>Streaming:</b> ${escapeHtml(streamingText)}`);
+  }
+}
+
 export function buildSlideCaption({
   badge,
   title,
@@ -102,6 +111,8 @@ export function buildSlideCaption({
   releaseDate,
   studios,
   countriesText,
+  modeLabel,
+  streamingText,
   regionLabel,
 }) {
   const lines = [];
@@ -118,6 +129,7 @@ export function buildSlideCaption({
     `📅 <b>${escapeHtml(dateLabel)}:</b> ${escapeHtml(formatItalianDate(releaseDate))}`,
     `🏢 <b>Studio:</b> ${escapeHtml(studios || 'Non specificato')}`,
   ];
+  appendDistributionLines(cardLines, modeLabel, streamingText);
   if (countriesText) {
     cardLines.push(`🌍 <b>Origine:</b> ${escapeHtml(countriesText)}`);
   }
@@ -133,6 +145,9 @@ export function buildNotificationCaption({
   releaseDate,
   studios,
   countriesText,
+  releasedInText,
+  modeLabel,
+  streamingText,
   scopeLabel,
   isReleaseDay = false,
   isCollection = false,
@@ -141,13 +156,23 @@ export function buildNotificationCaption({
   if (isCollection) {
     header = `🎉 <b>ESCE OGGI UN FILM DELLA TUA COLLEZIONE!</b>`;
   } else if (isReleaseDay) {
-    header = `🍿 <b>ESCE OGGI AL CINEMA!</b>`;
+    if (modeLabel === 'Solo Streaming') {
+      header = `📺 <b>ESCE OGGI IN STREAMING!</b>`;
+    } else if (modeLabel === 'Cinema + Streaming') {
+      header = `🍿 <b>ESCE OGGI (CINEMA + STREAMING)!</b>`;
+    } else {
+      header = `🍿 <b>ESCE OGGI AL CINEMA!</b>`;
+    }
   }
 
   const infoLines = [
     `📅 <b>Uscita:</b> ${escapeHtml(formatItalianDate(releaseDate))}`,
     `🏢 <b>Studio:</b> ${escapeHtml(studios || 'Non specificato')}`,
   ];
+  appendDistributionLines(infoLines, modeLabel, streamingText);
+  if (isReleaseDay && releasedInText) {
+    infoLines.push(`🎟 <b>Uscito in:</b> ${escapeHtml(releasedInText)}`);
+  }
   if (countriesText) {
     infoLines.push(`🌍 <b>Origine:</b> ${escapeHtml(countriesText)}`);
   }
@@ -176,6 +201,8 @@ export function buildDetailCaption({
   directors,
   studios,
   countriesText,
+  modeLabel,
+  streamingText,
   overview,
   hasTrailer,
 }) {
@@ -184,7 +211,7 @@ export function buildDetailCaption({
     headerLines.push(`<i>Titolo originale: ${escapeHtml(originalTitle)}</i>`);
   }
 
-  const dateLineLabel = regionLabel ? `Uscita (${regionLabel})` : 'Uscita cinema';
+  const dateLineLabel = regionLabel ? `Uscita (${regionLabel})` : 'Uscita';
   const statusPart = statusLabel ? ` · ${escapeHtml(statusLabel)}` : '';
   const metaLines = [
     `🗓 <b>${escapeHtml(dateLineLabel)}:</b> ${escapeHtml(formatItalianDate(releaseDate))}${statusPart}`,
@@ -197,6 +224,7 @@ export function buildDetailCaption({
 
   metaLines.push(`🎥 <b>Regia:</b> ${escapeHtml(directors || 'N/D')}`);
   metaLines.push(`🏢 <b>Studio:</b> ${escapeHtml(studios || 'N/D')}`);
+  appendDistributionLines(metaLines, modeLabel, streamingText);
   metaLines.push(`🌍 <b>Paese:</b> ${escapeHtml(countriesText || 'N/D')}`);
 
   if (!hasTrailer) {
