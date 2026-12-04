@@ -6,6 +6,9 @@ const DEFAULT_STATE = {
   notifiedMovieIds: [],
   releaseDayNotifiedIds: [],
   notifyRegion: 'GLOBAL', // 'GLOBAL' | 'IT'
+  notifyHour: 9,
+  notifyMinute: 0,
+  lastDailyRunDate: null,
   collection: [],
   trackedMessages: [],
   sliderSessions: {},
@@ -28,6 +31,16 @@ export function createStateStore(filePath = path.resolve(process.cwd(), 'data', 
           ? parsed.releaseDayNotifiedIds
           : [],
         notifyRegion: parsed.notifyRegion === 'IT' ? 'IT' : 'GLOBAL',
+        notifyHour:
+          Number.isInteger(parsed.notifyHour) && parsed.notifyHour >= 0 && parsed.notifyHour <= 23
+            ? parsed.notifyHour
+            : 9,
+        notifyMinute:
+          Number.isInteger(parsed.notifyMinute) && parsed.notifyMinute >= 0 && parsed.notifyMinute <= 59
+            ? parsed.notifyMinute
+            : 0,
+        lastDailyRunDate:
+          typeof parsed.lastDailyRunDate === 'string' ? parsed.lastDailyRunDate : null,
         collection: Array.isArray(parsed.collection) ? parsed.collection : [],
         trackedMessages: Array.isArray(parsed.trackedMessages) ? parsed.trackedMessages : [],
         sliderSessions:
@@ -101,6 +114,25 @@ export function createStateStore(filePath = path.resolve(process.cwd(), 'data', 
       state.notifyRegion = region === 'IT' ? 'IT' : 'GLOBAL';
       save();
       return state.notifyRegion;
+    },
+    getNotifyTime() {
+      return {
+        hour: state.notifyHour,
+        minute: state.notifyMinute,
+      };
+    },
+    setNotifyTime(hour, minute = 0) {
+      state.notifyHour = Math.max(0, Math.min(23, Number(hour)));
+      state.notifyMinute = Math.max(0, Math.min(59, Number(minute)));
+      save();
+      return this.getNotifyTime();
+    },
+    getLastDailyRunDate() {
+      return state.lastDailyRunDate;
+    },
+    setLastDailyRunDate(dateStr) {
+      state.lastDailyRunDate = dateStr || null;
+      save();
     },
     // --- COLLEZIONE ---
     getCollection() {

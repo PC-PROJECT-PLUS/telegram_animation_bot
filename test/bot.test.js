@@ -9,8 +9,11 @@ import {
   buildNotificationCaption,
   buildSlideCaption,
   formatItalianDate,
+  formatNotificationTime,
   formatRuntime,
+  getZonedDateTimeParts,
   isReadableTitle,
+  parseNotificationTime,
 } from '../src/format.js';
 import { createStateStore } from '../src/state.js';
 import {
@@ -107,9 +110,13 @@ test('createStateStore persiste film notificati, collezione, messaggi tracciati 
   const stateFile = path.join(tempDir, 'state.json');
 
   const store1 = createStateStore(stateFile);
+  assert.deepEqual(store1.getNotifyTime(), { hour: 9, minute: 0 });
+  assert.equal(store1.getLastDailyRunDate(), null);
   store1.markNotified(101);
   store1.markReleaseDayNotified(101);
   store1.setNotifyRegion('IT');
+  store1.setNotifyTime(18, 30);
+  store1.setLastDailyRunDate('2026-12-04');
   store1.saveSliderSession('abc123', { badge: 'test', movies: [{ id: 101 }] });
   store1.addToCollection({ id: 202, title: 'Film Futuro', releaseDate: '2026-12-25', releaseNotified: false });
   store1.trackMessage('999', 50, Date.now());
@@ -120,6 +127,8 @@ test('createStateStore persiste film notificati, collezione, messaggi tracciati 
   assert.equal(store2.hasReleaseDayNotified(101), true);
   assert.equal(store2.hasNotified(999), false);
   assert.equal(store2.getNotifyRegion(), 'IT');
+  assert.deepEqual(store2.getNotifyTime(), { hour: 18, minute: 30 });
+  assert.equal(store2.getLastDailyRunDate(), '2026-12-04');
   assert.equal(store2.getSliderSession('abc123').movies[0].id, 101);
   assert.equal(store2.isInCollection(202), true);
   assert.equal(store2.getCollection().length, 1);
@@ -216,6 +225,21 @@ test('extractReleaseInfo rileva Cinema, Streaming e piattaforme da watch/provide
     modeLabel: 'Solo Streaming',
     streamingText: 'Disney+',
   });
+});
+
+test('parseNotificationTime, formatNotificationTime e getZonedDateTimeParts gestiscono orari e fuso', () => {
+  assert.deepEqual(parseNotificationTime('9'), { hour: 9, minute: 0 });
+  assert.deepEqual(parseNotificationTime('09:30'), { hour: 9, minute: 30 });
+  assert.deepEqual(parseNotificationTime('21.15'), { hour: 21, minute: 15 });
+  assert.equal(parseNotificationTime('25:00'), null);
+  assert.equal(parseNotificationTime('abc'), null);
+  assert.equal(formatNotificationTime(9, 5), '09:05');
+
+  const zoned = getZonedDateTimeParts(new Date('2026-12-04T08:15:00Z'), 'Europe/Rome');
+  assert.equal(zoned.date, '2026-12-04');
+  assert.equal(zoned.hour, 9);
+  assert.equal(zoned.minute, 15);
+  assert.equal(zoned.totalMinutes, 555);
 });
 
 test('extractReleasedCountries e formatCountryCodes estraggono i paesi di uscita in sala', () => {

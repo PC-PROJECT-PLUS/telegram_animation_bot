@@ -34,13 +34,53 @@ export function getDisplayTitle(movie) {
   return String(movie?.title || movie?.original_title || '').trim();
 }
 
-export function getTodayIso(now = new Date()) {
-  return now.toISOString().slice(0, 10);
+export function getTodayIso(now = new Date(), timeZone = 'Europe/Rome') {
+  return getZonedDateTimeParts(now, timeZone).date;
 }
 
-export function addDaysIso(days, now = new Date()) {
-  const target = new Date(now.getTime() + days * 86400000);
+export function addDaysIso(days, now = new Date(), timeZone = 'Europe/Rome') {
+  const baseDate = getTodayIso(now, timeZone);
+  const [y, m, d] = baseDate.split('-').map(Number);
+  const target = new Date(Date.UTC(y, m - 1, d) + days * 86400000);
   return target.toISOString().slice(0, 10);
+}
+
+export function getZonedDateTimeParts(now = new Date(), timeZone = 'Europe/Rome') {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(now);
+
+  const map = Object.fromEntries(parts.map(p => [p.type, p.value]));
+  const hour = Number(map.hour);
+  const minute = Number(map.minute);
+  return {
+    date: `${map.year}-${map.month}-${map.day}`,
+    hour,
+    minute,
+    totalMinutes: hour * 60 + minute,
+  };
+}
+
+export function parseNotificationTime(input) {
+  const clean = String(input ?? '').trim();
+  const match = clean.match(/^(\d{1,2})(?:[:.](\d{2}))?$/);
+  if (!match) return null;
+
+  const hour = Number(match[1]);
+  const minute = match[2] !== undefined ? Number(match[2]) : 0;
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
+
+  return { hour, minute };
+}
+
+export function formatNotificationTime(hour = 9, minute = 0) {
+  return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
 }
 
 /**

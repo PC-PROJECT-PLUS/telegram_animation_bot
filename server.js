@@ -13,8 +13,11 @@ import {
   buildNotificationCaption,
   buildSlideCaption,
   escapeHtml,
+  formatNotificationTime,
   getDisplayTitle,
   getTodayIso,
+  getZonedDateTimeParts,
+  parseNotificationTime,
 } from './src/format.js';
 import { createStateStore } from './src/state.js';
 import {
@@ -39,7 +42,7 @@ const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const MY_CHAT_ID = String(process.env.TELEGRAM_CHAT_ID || '');
 const PUBLIC_URL = process.env.PUBLIC_URL;
 const NOTIFY_WINDOW_DAYS = Number(process.env.NOTIFY_WINDOW_DAYS || 60);
-const CHECK_INTERVAL_MINUTES = Number(process.env.CHECK_INTERVAL_MINUTES || 60);
+const BOT_TIMEZONE = process.env.BOT_TIMEZONE || 'Europe/Rome';
 
 const app = express();
 app.use(express.json());
@@ -835,26 +838,19 @@ async function handlePulisciCommand(chatId, triggerMessageId) {
   }
 }
 
-async function handleNotificheCommand(chatId, arg) {
-  const normalized = arg.trim().toLowerCase();
-  if (normalized === 'italia' || normalized === 'it') {
-    stateStore.setNotifyRegion('IT');
-  } else if (normalized === 'mondo' || normalized === 'global' || normalized === 'tutto') {
-    stateStore.setNotifyRegion('GLOBAL');
-  }
-
+function buildNotifySettingsPayload() {
   const current = stateStore.getNotifyRegion();
-  const label = current === 'IT' ? '🇮🇹 Solo uscite nelle sale italiane' : '🌍 Tutto il mondo';
+  const label = current === 'IT' ? '🇮🇹 Solo uscite italiane' : '🌍 Tutto il mondo';
+  const { hour, minute } = stateStore.getNotifyTime();
+  const timeStr = formatNotificationTime(hour, minute);
 
-  await tgApi('sendMessage', {
-    chat_id: chatId,
+  return {
     text:
-      `🔔 <b>Notifiche automatiche in background</b>\n\n` +
+      `🔔 <b>Notifiche automatiche giornaliere</b>\n\n` +
       `• <b>Ambito attivo:</b> ${label}\n` +
-      `• <b>Finestra monitorata:</b> prossimi ${NOTIFY_WINDOW_DAYS} giorni + avviso il giorno d'uscita\n` +
-      `• <b>Frequenza controllo:</b> ogni ${CHECK_INTERVAL_MINUTES} minuti\n\n` +
-      `<i>Scegli quali uscite vuoi ricevere automaticamente:</i>`,
-    parse_mode: 'HTML',
+      `• <b>Orario invio:</b> ogni giorno alle <b>${timeStr}</b> (max 1 invio al giorno)\n` +
+      `• <b>Finestra monitorata:</b> prossimi ${NOTIFY_WINDOW_DAYS} giorni + uscite del giorno\n\n` +
+      `<i>Scegli l'ambito delle notifiche (usa /ora per cambiare l'orario):</i>`,
     reply_markup: {
       inline_keyboard: [
         [
@@ -869,30 +865,162 @@ async function handleNotificheCommand(chatId, arg) {
         ],
       ],
     },
+  };
+}
+
+function buildTimeSettingsPayload() {
+  const { date: todayLocal, totalMinutes } = getZonedDateTimeParts(new Date(), BOT_TIMEZONE);
+  const { hour, minute } = stateStore.getNotifyTime();
+  const timeStr = formatNotificationTime(hour, minute);
+  const targetMinutes = hour * 60 + minute;
+  const alreadyRanToday = stateStore.getLastDailyRunDate() === todayLocal;
+
+  const nextRunText = alreadyRanToday
+    ? `domani alle <b>${timeStr}</b> (notifiche di oggi già inviate)`
+    : totalMinutes >= targetMinutes
+      ? `a breve (orario di oggi già raggiunto)`
+      : `oggi alle <b>${timeStr}</b>`;
+
+  const presets = [
+    [8, 0],
+    [9, 0],
+    [12, 0],
+    [18, 0],
+    [20, 0],
+    [21, 0],
+  ];
+
+  const buttons = presets.map(([h, m]) => {
+    const label = formatNotificationTime(h, m);
+    const active = h === hour && m === minute ? '✅ ' : '';
+    return { text: `${active}${label}`, callback_data: `time_${h}_${m}` };
+  });
+
+  return {
+    text:
+      `⏰ <b>Orario notifiche automatiche</b>\n\n` +
+      `• <b>Orario attuale:</b> <b>${timeStr}</b> (${escapeHtml(BOT_TIMEZONE)})\n` +
+      `• <b>Prossimo invio:</b> ${nextRunText}\n\n` +
+      `<i>Scegli un orario rapido qui sotto oppure scrivi</i> <code>/ora HH:MM</code> <i>(es.</i> <code>/ora 09:30</code> <i>o</i> <code>/ora 18</code><i>):</i>`,
+    reply_markup: {
+      inline_keyboard: [buttons.slice(0, 3), buttons.slice(3, 6)],
+    },
+  };
+}
+
+async function handleNotificheCommand(chatId, arg) {
+  const normalized = arg.trim().toLowerCase();
+  if (normalized === 'italia' || normalized === 'it') {
+    stateStore.setNotifyRegion('IT');
+  } else if (normalized === 'mondo' || normalized === 'global' || normalized === 'tutto') {
+    stateStore.setNotifyRegion('GLOBAL');
+  }
+
+  const payload = buildNotifySettingsPayload();
+  await tgApi('sendMessage', {
+    chat_id: chatId,
+    text: payload.text,
+    parse_mode: 'HTML',
+    reply_markup: payload.reply_markup,
+  });
+}
+
+async function handleOraCommand(chatId, arg) {
+  const trimmed = String(arg || '').trim();
+  if (trimmed) {
+    const parsed = parseNotificationTime(trimmed);
+    if (!parsed) {
+      await tgApi('sendMessage', {
+        chat_id: chatId,
+        text:
+          `⚠️ Orario non valido: <code>${escapeHtml(trimmed)}</code>.\n` +
+          `Usa il formato <code>/ora 9</code> oppure <code>/ora 09:30</code> (tra 00:00 e 23:59).`,
+        parse_mode: 'HTML',
+      });
+      return;
+    }
+    stateStore.setNotifyTime(parsed.hour, parsed.minute);
+  }
+
+  const payload = buildTimeSettingsPayload();
+  await tgApi('sendMessage', {
+    chat_id: chatId,
+    text: payload.text,
+    parse_mode: 'HTML',
+    reply_markup: payload.reply_markup,
+  });
+}
+
+function buildCommandsListHtml(notifyLabel, timeStr) {
+  return (
+    `<blockquote>` +
+    `<b>🔍 Esplorazione catalogo</b>\n` +
+    `🎟 <b>/uscite</b> — Uscite (cinema e streaming) nei prossimi ${NOTIFY_WINDOW_DAYS} giorni\n` +
+    `🇮🇹 <b>/italia</b> — Tutte le uscite future in Italia\n` +
+    `🌍 <b>/nazione</b> <i>&lt;paese&gt;</i> — Uscite per nazione (es. <code>/nazione JP</code>, <code>/nazione Francia</code>)\n` +
+    `📆 <b>/questanno</b> — Uscite rimanenti nell'anno corrente\n` +
+    `🔮 <b>/futuro</b> — Film annunciati per i prossimi anni\n\n` +
+    `<b>📅 Uscite di oggi</b>\n` +
+    `📅 <b>/oggi</b> — Film d'animazione in uscita oggi nel mondo\n` +
+    `🇮🇹 <b>/oggi ita</b> — Film in uscita oggi in Italia\n` +
+    `🌐 <b>/oggi</b> <i>&lt;paese&gt;</i> — Film in uscita oggi in una nazione (es. <code>/oggi JP</code>)\n\n` +
+    `<b>⚙️ Collezione &amp; Impostazioni</b>\n` +
+    `⭐ <b>/collezione</b> — I tuoi film salvati (con avviso il giorno d'uscita)\n` +
+    `🔔 <b>/notifiche</b> — Avvisi automatici Mondo o Solo Italia (attivo: ${notifyLabel})\n` +
+    `⏰ <b>/ora</b> — Orario invio notifiche (attivo: <b>${timeStr}</b>)\n` +
+    `🧹 <b>/pulisci</b> — Pulisce i messaggi recenti della chat (ultime 48h)\n` +
+    `📖 <b>/comandi</b> — Mostra questo elenco\n` +
+    `🚀 <b>/start</b> — Messaggio introduttivo completo` +
+    `</blockquote>`
+  );
+}
+
+async function handleStartCommand(chatId) {
+  const notifyLabel = stateStore.getNotifyRegion() === 'IT' ? '🇮🇹 Solo Italia' : '🌍 Tutto il mondo';
+  const { hour, minute } = stateStore.getNotifyTime();
+  const timeStr = formatNotificationTime(hour, minute);
+
+  const text =
+    `🎬 <b>Benvenuto in Animation Cinema Bot!</b>\n\n` +
+    `Questo bot ti aiuta a seguire <b>esclusivamente i film d'animazione</b> (lungometraggi ≥ 45 min) in arrivo <b>al cinema e sulle piattaforme streaming</b>, filtrando automaticamente i titoli con caratteri non latini illeggibili.\n\n` +
+    `<b>✨ Come funziona:</b>\n` +
+    `• <b>Monitoraggio automatico giornaliero:</b> ogni giorno alle <b>${timeStr}</b> (max 1 invio al giorno, senza duplicati) controlla i nuovi film entrati nella finestra dei prossimi <b>${NOTIFY_WINDOW_DAYS} giorni</b> e segnala quelli in uscita <b>proprio oggi</b> (indicando paesi di uscita ed eventuali piattaforme come Netflix, Prime Video, Disney+, ecc.).\n` +
+    `• <b>Slider interattivo:</b> ogni ricerca apre un unico messaggio sfogliabile con locandina, data leggibile, studio, distribuzione e pulsante per aprire la <b>scheda completa con trama e trailer</b>.\n` +
+    `• <b>Collezione personale:</b> salva qualsiasi film con <b>⭐ Salva in collezione</b> per tenerlo d'occhio e ricevere un avviso dedicato il giorno in cui esce.\n\n` +
+    `<b>📖 Comandi disponibili:</b>\n` +
+    `${buildCommandsListHtml(notifyLabel, timeStr)}\n\n` +
+    `👇 <i>Scegli un'azione rapida per iniziare subito:</i>`;
+
+  await tgApi('sendMessage', {
+    chat_id: chatId,
+    text,
+    parse_mode: 'HTML',
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: '🎟 Prossime uscite', callback_data: 'cmd_uscite' },
+          { text: '🇮🇹 Uscite Italia', callback_data: 'cmd_italia' },
+        ],
+        [
+          { text: '📅 Escono oggi', callback_data: 'cmd_oggi' },
+          { text: '⭐ Collezione', callback_data: 'cmd_collezione' },
+        ],
+      ],
+    },
   });
 }
 
 async function handleComandiCommand(chatId) {
   const notifyLabel = stateStore.getNotifyRegion() === 'IT' ? '🇮🇹 Solo Italia' : '🌍 Tutto il mondo';
+  const { hour, minute } = stateStore.getNotifyTime();
+  const timeStr = formatNotificationTime(hour, minute);
+
   await tgApi('sendMessage', {
     chat_id: chatId,
     text:
       `🎬 <b>Animation Cinema Bot — Comandi</b>\n\n` +
-      `<blockquote>` +
-      `🎟 <b>/uscite</b> — Slider uscite (cinema e streaming) nei prossimi ${NOTIFY_WINDOW_DAYS} giorni\n` +
-      `📅 <b>/oggi</b> — Film in uscita oggi nel mondo\n` +
-      `🇮🇹 <b>/oggi ita</b> — Film in uscita oggi in Italia (cinema o streaming)\n` +
-      `🌐 <b>/oggi</b> <i>&lt;paese&gt;</i> — Film in uscita oggi nella nazione indicata (es. <code>/oggi JP</code>)\n` +
-      `🇮🇹 <b>/italia</b> — Tutte le uscite future in Italia (cinema e streaming)\n` +
-      `🌍 <b>/nazione</b> <i>&lt;paese&gt;</i> — Tutte le uscite per nazione (es. <code>/nazione JP</code>)\n` +
-      `📆 <b>/questanno</b> — Slider delle uscite rimanenti nell'anno corrente\n` +
-      `🔮 <b>/futuro</b> — Film d'animazione annunciati per i prossimi anni\n` +
-      `⭐ <b>/collezione</b> — I tuoi film salvati (con notifica il giorno d'uscita)\n` +
-      `🔔 <b>/notifiche</b> — Imposta avvisi automatici Mondo o Solo Italia (attivo: ${notifyLabel})\n` +
-      `🧹 <b>/pulisci</b> — Pulisce i messaggi recenti della chat (ultime 48h)\n` +
-      `📖 <b>/comandi</b> — Mostra questo elenco` +
-      `</blockquote>\n\n` +
-      `✨ <i>Il bot controlla automaticamente ogni ${CHECK_INTERVAL_MINUTES} min sia i nuovi film in arrivo (cinema e streaming) entro ${NOTIFY_WINDOW_DAYS} giorni sia quelli in uscita oggi.</i>`,
+      `${buildCommandsListHtml(notifyLabel, timeStr)}\n\n` +
+      `✨ <i>Le notifiche automatiche vengono inviate al massimo una volta al giorno alle <b>${timeStr}</b> per nuovi film in arrivo (entro ${NOTIFY_WINDOW_DAYS} giorni) e uscite del giorno (cinema e streaming).</i>`,
     parse_mode: 'HTML',
   });
 }
@@ -969,12 +1097,12 @@ async function sendMovieAlert({
 // --- CONTROLLO AUTOMATICO IN BACKGROUND ---
 
 async function runBackgroundReleaseCheck() {
-  if (isCheckingBackground || !MY_CHAT_ID || !TMDB_API_KEY || !TELEGRAM_BOT_TOKEN) return;
+  if (isCheckingBackground || !MY_CHAT_ID || !TMDB_API_KEY || !TELEGRAM_BOT_TOKEN) return false;
   isCheckingBackground = true;
 
   try {
-    const today = getTodayIso();
-    const horizon = addDaysIso(NOTIFY_WINDOW_DAYS);
+    const today = getTodayIso(new Date(), BOT_TIMEZONE);
+    const horizon = addDaysIso(NOTIFY_WINDOW_DAYS, new Date(), BOT_TIMEZONE);
     const notifyRegion = stateStore.getNotifyRegion();
     const isItalyOnly = notifyRegion === 'IT';
     const regionCode = isItalyOnly ? 'IT' : null;
@@ -1093,10 +1221,54 @@ async function runBackgroundReleaseCheck() {
       }
       await new Promise(resolve => setTimeout(resolve, 400));
     }
+
+    return true;
   } catch (err) {
     console.error('[Monitor] Errore durante il controllo automatico:', err);
+    return false;
   } finally {
     isCheckingBackground = false;
+  }
+}
+
+async function seedMonitorBaselineIfNeeded() {
+  if (stateStore.isMonitorInitialized() || !TMDB_API_KEY) return;
+  try {
+    const today = getTodayIso(new Date(), BOT_TIMEZONE);
+    const horizon = addDaysIso(NOTIFY_WINDOW_DAYS, new Date(), BOT_TIMEZONE);
+    const notifyRegion = stateStore.getNotifyRegion();
+    const isItalyOnly = notifyRegion === 'IT';
+    const upcomingMovies = await tmdb.collectCinemaMovies({
+      dateGte: today,
+      dateLte: horizon,
+      region: isItalyOnly ? 'IT' : undefined,
+      sortBy: isItalyOnly ? 'release_date.asc' : 'primary_release_date.asc',
+      maxResults: 40,
+      maxPages: 4,
+    });
+    stateStore.markMonitorInitialized(upcomingMovies.map(m => m.id));
+    console.log(`[Monitor] Baseline iniziale salvata (${upcomingMovies.length} film).`);
+  } catch (err) {
+    console.error('[Monitor] Errore inizializzazione baseline:', err.message);
+  }
+}
+
+async function runScheduledDailyTick() {
+  if (!stateStore.isMonitorInitialized()) {
+    await seedMonitorBaselineIfNeeded();
+  }
+
+  const { date: todayLocal, totalMinutes } = getZonedDateTimeParts(new Date(), BOT_TIMEZONE);
+  if (stateStore.getLastDailyRunDate() === todayLocal) return;
+
+  const { hour, minute } = stateStore.getNotifyTime();
+  const targetMinutes = hour * 60 + minute;
+  if (totalMinutes < targetMinutes) return;
+
+  const completed = await runBackgroundReleaseCheck();
+  if (completed) {
+    stateStore.setLastDailyRunDate(todayLocal);
+    console.log(`[Monitor] Invio giornaliero completato per ${todayLocal} (orario impostato ${formatNotificationTime(hour, minute)}).`);
   }
 }
 
@@ -1151,32 +1323,34 @@ app.post('/webhook', async (req, res) => {
         if (country) await sendTodayReleases(chatId, country);
       } else if (data.startsWith('notify_')) {
         const mode = data.replace('notify_', '');
-        const updated = stateStore.setNotifyRegion(mode);
-        const label = updated === 'IT' ? '🇮🇹 Solo uscite nelle sale italiane' : '🌍 Tutto il mondo';
+        stateStore.setNotifyRegion(mode);
+        const payload = buildNotifySettingsPayload();
         await tgApi('editMessageText', {
           chat_id: chatId,
           message_id: cb.message.message_id,
-          text:
-            `🔔 <b>Notifiche automatiche aggiornate!</b>\n\n` +
-            `• <b>Ambito attivo:</b> ${label}\n` +
-            `• <b>Finestra monitorata:</b> prossimi ${NOTIFY_WINDOW_DAYS} giorni + avviso il giorno d'uscita\n` +
-            `• <b>Frequenza controllo:</b> ogni ${CHECK_INTERVAL_MINUTES} minuti`,
+          text: payload.text,
           parse_mode: 'HTML',
-          reply_markup: {
-            inline_keyboard: [
-              [
-                {
-                  text: `${updated === 'GLOBAL' ? '✅ ' : ''}🌍 Tutto il mondo`,
-                  callback_data: 'notify_GLOBAL',
-                },
-                {
-                  text: `${updated === 'IT' ? '✅ ' : ''}🇮🇹 Solo Italia`,
-                  callback_data: 'notify_IT',
-                },
-              ],
-            ],
-          },
+          reply_markup: payload.reply_markup,
         });
+      } else if (data.startsWith('time_')) {
+        const [, hStr, mStr] = data.split('_');
+        stateStore.setNotifyTime(Number(hStr), Number(mStr));
+        const payload = buildTimeSettingsPayload();
+        await tgApi('editMessageText', {
+          chat_id: chatId,
+          message_id: cb.message.message_id,
+          text: payload.text,
+          parse_mode: 'HTML',
+          reply_markup: payload.reply_markup,
+        });
+      } else if (data === 'cmd_uscite') {
+        await handleUsciteCommand(chatId);
+      } else if (data === 'cmd_italia') {
+        await handleCountryReleasesCommand(chatId, resolveCountry('IT'));
+      } else if (data === 'cmd_oggi') {
+        await handleOggiCommand(chatId, '');
+      } else if (data === 'cmd_collezione') {
+        await handleCollezioneCommand(chatId);
       } else if (data === 'close_msg') {
         await tgApi('deleteMessage', {
           chat_id: chatId,
@@ -1199,7 +1373,9 @@ app.post('/webhook', async (req, res) => {
     const cmd = rawCmd.split('@')[0].toLowerCase();
     const arg = argParts.join(' ').trim();
 
-    if (cmd === '/uscite') {
+    if (cmd === '/start') {
+      await handleStartCommand(chatId);
+    } else if (cmd === '/uscite') {
       await handleUsciteCommand(chatId);
     } else if (cmd === '/oggi') {
       await handleOggiCommand(chatId, arg);
@@ -1220,6 +1396,8 @@ app.post('/webhook', async (req, res) => {
       await handlePulisciCommand(chatId, message.message_id);
     } else if (cmd === '/notifiche') {
       await handleNotificheCommand(chatId, arg);
+    } else if (cmd === '/ora' || cmd === '/orario') {
+      await handleOraCommand(chatId, arg);
     } else {
       await handleComandiCommand(chatId);
     }
@@ -1236,6 +1414,7 @@ async function registerBotCommands() {
   if (!TELEGRAM_BOT_TOKEN) return;
   await tgApi('setMyCommands', {
     commands: [
+      { command: 'start', description: 'Introduzione e guida completa del bot' },
       { command: 'uscite', description: `Uscite cinema & streaming (prossimi ${NOTIFY_WINDOW_DAYS} giorni)` },
       { command: 'oggi', description: 'Film in uscita oggi (es. /oggi, /oggi ita, /oggi JP)' },
       { command: 'italia', description: 'Tutte le uscite in Italia (cinema e streaming)' },
@@ -1244,6 +1423,7 @@ async function registerBotCommands() {
       { command: 'futuro', description: 'Film annunciati per i prossimi anni' },
       { command: 'collezione', description: 'I tuoi film salvati con avviso all’uscita' },
       { command: 'notifiche', description: 'Notifiche automatiche (Mondo / Italia)' },
+      { command: 'ora', description: 'Orario invio notifiche (default 09:00)' },
       { command: 'pulisci', description: 'Pulisce i messaggi recenti della chat' },
       { command: 'comandi', description: 'Mostra la guida completa dei comandi' },
     ],
@@ -1262,11 +1442,10 @@ app.listen(PORT, async () => {
     console.log('Webhook registrato:', hook);
   }
 
-  const intervalMs = Math.max(15, CHECK_INTERVAL_MINUTES) * 60 * 1000;
   setTimeout(() => {
-    runBackgroundReleaseCheck();
-  }, 8000);
+    runScheduledDailyTick();
+  }, 5000);
   setInterval(() => {
-    runBackgroundReleaseCheck();
-  }, intervalMs);
+    runScheduledDailyTick();
+  }, 60 * 1000);
 });
