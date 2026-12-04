@@ -32,7 +32,7 @@ const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const MY_CHAT_ID = String(process.env.TELEGRAM_CHAT_ID || '');
 const PUBLIC_URL = process.env.PUBLIC_URL;
 const NOTIFY_WINDOW_DAYS = Number(process.env.NOTIFY_WINDOW_DAYS || 60);
-const CHECK_INTERVAL_MINUTES = Number(process.env.CHECK_INTERVAL_MINUTES || 240);
+const CHECK_INTERVAL_MINUTES = Number(process.env.CHECK_INTERVAL_MINUTES || 60);
 
 const app = express();
 app.use(express.json());
@@ -44,16 +44,22 @@ let isCheckingBackground = false;
 
 // --- HELPER TELEGRAM ---
 
-async function tgApi(method, body) {
+async function tgApi(method, body, { trackResult = true } = {}) {
   const res = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/${method}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
   const json = await res.json();
+
   if (!json.ok && !String(json.description || '').includes('message is not modified')) {
     console.error(`Telegram API ${method} errore:`, json.description || json);
   }
+
+  if (trackResult && json.ok && json.result?.message_id && json.result?.chat?.id) {
+    stateStore.trackMessage(json.result.chat.id, json.result.message_id);
+  }
+
   return json;
 }
 
@@ -63,23 +69,93 @@ function buildInfoCallbackData(movieId, region, releaseDate) {
   return `info_${movieId}_${safeRegion}_${safeDate}`;
 }
 
-function buildSliderKeyboard(sessionId, index, total, movie, region, releaseDate) {
+function buildCollectionButtonLabel(movieId, isCollectionSlider = false) {
+  if (isCollectionSlider) return '🗑 Rimuovi dalla collezione';
+  return stateStore.isInCollection(movieId)
+    ? '✅ Nella collezione'
+    : '⭐ Salva in collezione';
+}
+
+function buildSliderKeyboard(session, index, movie, releaseDate) {
+  const total = session.movies.length;
   const rows = [];
+
   if (total > 1) {
     const prevIndex = (index - 1 + total) % total;
     const nextIndex = (index + 1) % total;
     rows.push([
-      { text: '⬅️ Prec.', callback_data: `slide_${sessionId}_${prevIndex}` },
+      { text: '⬅️ Prec.', callback_data: `slide_${session.id}_${prevIndex}` },
       { text: `🎞 ${index + 1} / ${total}`, callback_data: 'noop' },
-      { text: 'Succ. ➡️', callback_data: `slide_${sessionId}_${nextIndex}` },
+      { text: 'Succ. ➡️', callback_data: `slide_${session.id}_${nextIndex}` },
     ]);
   }
+
   rows.push([
     {
       text: '📋 Scheda completa e Trailer',
-      callback_data: buildInfoCallbackData(movie.id, region, releaseDate),
+      callback_data: buildInfoCallbackData(movie.id, session.region, releaseDate),
     },
   ]);
+
+  rows.push([
+    {
+      text: buildCollectionButtonLabel(movie.id, session.isCollection),
+      callback_data: `scol_${session.id}_${index}`,
+    },
+  ]);
+
+  return { inline_keyboard: rows };
+}
+
+function buildDetailKeyboard(movieId, region, releaseDate, trailerUrl) {
+  const actionRow = [];
+  if (trailerUrl) {
+    actionRow.push({ text: '▶️ Guarda il Trailer', url: trailerUrl });
+  }
+  actionRow.push({
+    text: '🌐 Apri su TMDb',
+    url: `https://www.themoviedb.org/movie/${movieId}`,
+  });
+
+  const safeRegion = region || 'GLOBAL';
+  const safeDate = releaseDate || '';
+
+  return {
+    inline_keyboard: [
+      actionRow,
+      [
+        {
+          text: buildCollectionButtonLabel(movieId, false),
+          callback_data: `mcol_${movieId}_${safeRegion}_${safeDate}`,
+        },
+        { text: '✖️ Chiudi scheda', callback_data: 'close_msg' },
+      ],
+    ],
+  };
+}
+
+function buildNotificationKeyboard(movieId, region, releaseDate, trailerUrl) {
+  const safeRegion = region || 'GLOBAL';
+  const safeDate = releaseDate || '';
+  const rows = [
+    [
+      {
+        text: '📋 Scheda completa e Trailer',
+        callback_data: buildInfoCallbackData(movieId, safeRegion, safeDate),
+      },
+    ],
+    [
+      {
+        text: buildCollectionButtonLabel(movieId, false),
+        callback_data: `mcol_${movieId}_${safeRegion}_${safeDate}`,
+      },
+    ],
+  ];
+
+  if (trailerUrl) {
+    rows[1].unshift({ text: '▶️ Trailer', url: trailerUrl });
+  }
+
   return { inline_keyboard: rows };
 }
 
@@ -100,11 +176,13 @@ async function prepareSlidePayload(session, index) {
     console.error(`Dettagli slide falliti per movie ${movie.id}:`, err.message);
   }
 
+  const effectiveRegion = movie.region || session.region;
   const releaseDate = extractRegionalReleaseDate(
     details,
-    session.region,
-    movie.release_date,
+    effectiveRegion,
+    movie.releaseDate || movie.release_date,
   );
+
   const caption = buildSlideCaption({
     badge: session.badge,
     title: getDisplayTitle(details || movie),
@@ -112,25 +190,68 @@ async function prepareSlidePayload(session, index) {
     releaseDate,
     studios: extractStudios(details),
     countriesText: details ? formatCountryList(details.production_countries) : '',
-    regionLabel: session.regionLabel,
+    regionLabel: movie.region || session.regionLabel,
   });
 
   const imageUrl = getBestImageUrl(details || movie, 'w780');
-  const replyMarkup = buildSliderKeyboard(
-    session.id,
-    index,
-    session.movies.length,
-    movie,
-    session.region,
-    releaseDate,
-  );
+  const replyMarkup = buildSliderKeyboard(session, index, movie, releaseDate);
 
   return { caption, imageUrl, replyMarkup };
 }
 
+async function renderSlideUpdate(chatId, messageId, wasPhoto, { caption, imageUrl, replyMarkup }) {
+  if (wasPhoto && imageUrl) {
+    await tgApi('editMessageMedia', {
+      chat_id: chatId,
+      message_id: messageId,
+      media: {
+        type: 'photo',
+        media: imageUrl,
+        caption,
+        parse_mode: 'HTML',
+      },
+      reply_markup: replyMarkup,
+    });
+  } else if (!wasPhoto && !imageUrl) {
+    await tgApi('editMessageText', {
+      chat_id: chatId,
+      message_id: messageId,
+      text: caption,
+      parse_mode: 'HTML',
+      reply_markup: replyMarkup,
+    });
+  } else {
+    await tgApi('deleteMessage', { chat_id: chatId, message_id: messageId });
+    if (imageUrl) {
+      await tgApi('sendPhoto', {
+        chat_id: chatId,
+        photo: imageUrl,
+        caption,
+        parse_mode: 'HTML',
+        reply_markup: replyMarkup,
+      });
+    } else {
+      await tgApi('sendMessage', {
+        chat_id: chatId,
+        text: caption,
+        parse_mode: 'HTML',
+        reply_markup: replyMarkup,
+      });
+    }
+  }
+}
+
 // --- SLIDER INTERATTIVO ---
 
-async function sendMovieSlider({ chatId, movies, badge, region = null, regionLabel = null, emptyMessage }) {
+async function sendMovieSlider({
+  chatId,
+  movies,
+  badge,
+  region = null,
+  regionLabel = null,
+  isCollection = false,
+  emptyMessage,
+}) {
   if (!movies.length) {
     await tgApi('sendMessage', {
       chat_id: chatId,
@@ -145,7 +266,8 @@ async function sendMovieSlider({ chatId, movies, badge, region = null, regionLab
     id: m.id,
     title: m.title,
     original_title: m.original_title,
-    release_date: m.release_date,
+    release_date: m.releaseDate || m.release_date,
+    region: m.region || null,
     poster_path: m.poster_path,
     backdrop_path: m.backdrop_path,
   }));
@@ -155,6 +277,7 @@ async function sendMovieSlider({ chatId, movies, badge, region = null, regionLab
     badge,
     region,
     regionLabel,
+    isCollection,
     movies: compactMovies,
   };
   stateStore.saveSliderSession(sessionId, session);
@@ -197,51 +320,126 @@ async function handleSlideNavigation(cb, sessionId, targetIndex) {
   await tgApi('answerCallbackQuery', { callback_query_id: cb.id });
 
   const safeIndex = ((targetIndex % session.movies.length) + session.movies.length) % session.movies.length;
-  const { caption, imageUrl, replyMarkup } = await prepareSlidePayload(session, safeIndex);
+  const payload = await prepareSlidePayload(session, safeIndex);
   prefetchAdjacentSlides(session.movies, safeIndex);
 
-  const wasPhoto = Boolean(cb.message.photo?.length);
+  await renderSlideUpdate(chatId, messageId, Boolean(cb.message.photo?.length), payload);
+}
 
-  if (wasPhoto && imageUrl) {
-    await tgApi('editMessageMedia', {
-      chat_id: chatId,
-      message_id: messageId,
-      media: {
-        type: 'photo',
-        media: imageUrl,
-        caption,
-        parse_mode: 'HTML',
-      },
-      reply_markup: replyMarkup,
+// --- GESTIONE COLLEZIONE DA PULSANTI ---
+
+async function saveMovieToCollection(movieId, region, fallbackDate) {
+  let details = null;
+  try {
+    details = await tmdb.fetchMovieDetails(movieId);
+  } catch (err) {
+    console.error(`Dettagli collezione falliti per ${movieId}:`, err.message);
+  }
+
+  const normalizedRegion = region && region !== 'GLOBAL' ? region : null;
+  const releaseDate = extractRegionalReleaseDate(details, normalizedRegion, fallbackDate) || '';
+  const today = getTodayIso();
+
+  return stateStore.addToCollection({
+    id: Number(movieId),
+    title: getDisplayTitle(details) || `Film #${movieId}`,
+    original_title: details?.original_title || '',
+    releaseDate,
+    region: normalizedRegion,
+    poster_path: details?.poster_path || null,
+    backdrop_path: details?.backdrop_path || null,
+    releaseNotified: Boolean(releaseDate && releaseDate <= today),
+  });
+}
+
+async function handleSliderCollectionToggle(cb, sessionId, index) {
+  const chatId = String(cb.message.chat.id);
+  const messageId = cb.message.message_id;
+  const session = stateStore.getSliderSession(sessionId);
+
+  if (!session || !session.movies?.[index]) {
+    await tgApi('answerCallbackQuery', {
+      callback_query_id: cb.id,
+      text: 'Questa sessione è scaduta: rilancia il comando.',
+      show_alert: true,
     });
-  } else if (!wasPhoto && !imageUrl) {
-    await tgApi('editMessageText', {
-      chat_id: chatId,
-      message_id: messageId,
-      text: caption,
-      parse_mode: 'HTML',
-      reply_markup: replyMarkup,
-    });
+    return;
+  }
+
+  const movie = session.movies[index];
+  const effectiveRegion = movie.region || session.region;
+  const alreadySaved = stateStore.isInCollection(movie.id);
+
+  if (alreadySaved) {
+    stateStore.removeFromCollection(movie.id);
   } else {
-    // Cambio tra messaggio con foto e messaggio solo testo
-    await tgApi('deleteMessage', { chat_id: chatId, message_id: messageId });
-    if (imageUrl) {
-      await tgApi('sendPhoto', {
-        chat_id: chatId,
-        photo: imageUrl,
-        caption,
-        parse_mode: 'HTML',
-        reply_markup: replyMarkup,
-      });
-    } else {
+    await saveMovieToCollection(movie.id, effectiveRegion, movie.release_date);
+  }
+
+  await tgApi('answerCallbackQuery', {
+    callback_query_id: cb.id,
+    text: alreadySaved ? '🗑 Rimosso dalla collezione' : '⭐ Salvato nella collezione!',
+  });
+
+  if (session.isCollection && alreadySaved) {
+    session.movies.splice(index, 1);
+    stateStore.saveSliderSession(sessionId, session);
+
+    if (!session.movies.length) {
+      await tgApi('deleteMessage', { chat_id: chatId, message_id: messageId });
       await tgApi('sendMessage', {
         chat_id: chatId,
-        text: caption,
+        text: '⭐ La tua collezione è ora vuota.\nPuoi salvare nuovi film premendo <b>⭐ Salva in collezione</b> sotto qualsiasi scheda o slider.',
         parse_mode: 'HTML',
-        reply_markup: replyMarkup,
       });
+      return;
     }
+
+    const nextIndex = index >= session.movies.length ? 0 : index;
+    const payload = await prepareSlidePayload(session, nextIndex);
+    await renderSlideUpdate(chatId, messageId, Boolean(cb.message.photo?.length), payload);
+    return;
   }
+
+  const replyMarkup = buildSliderKeyboard(session, index, movie, movie.release_date);
+  await tgApi('editMessageReplyMarkup', {
+    chat_id: chatId,
+    message_id: messageId,
+    reply_markup: replyMarkup,
+  });
+}
+
+async function handleCardCollectionToggle(cb, movieId, region, fallbackDate) {
+  const chatId = String(cb.message.chat.id);
+  const messageId = cb.message.message_id;
+  const alreadySaved = stateStore.isInCollection(movieId);
+
+  if (alreadySaved) {
+    stateStore.removeFromCollection(movieId);
+  } else {
+    await saveMovieToCollection(movieId, region, fallbackDate);
+  }
+
+  await tgApi('answerCallbackQuery', {
+    callback_query_id: cb.id,
+    text: alreadySaved ? '🗑 Rimosso dalla collezione' : '⭐ Salvato nella collezione!',
+  });
+
+  // Ricostruisce i pulsanti mantenendo eventuale pulsante trailer esistente
+  const existingRows = cb.message.reply_markup?.inline_keyboard || [];
+  const isDetailCard = existingRows.some(row => row.some(btn => btn.callback_data === 'close_msg'));
+  const trailerButton = existingRows.flat().find(btn => btn.url && String(btn.url).includes('youtube.com'));
+  const trailerUrl = trailerButton?.url || null;
+
+  const updatedMarkup = isDetailCard
+    ? buildDetailKeyboard(movieId, region, fallbackDate, trailerUrl)
+    : buildNotificationKeyboard(movieId, region, fallbackDate, trailerUrl);
+
+  await tgApi('editMessageReplyMarkup', {
+    chat_id: chatId,
+    message_id: messageId,
+    reply_markup: updatedMarkup,
+  });
 }
 
 // --- SCHEDA DETTAGLIATA ---
@@ -269,23 +467,9 @@ async function sendMovieFullDetails(chatId, movieId, region = 'GLOBAL', fallback
     hasTrailer: Boolean(trailerUrl),
   });
 
-  const actionRow = [];
-  if (trailerUrl) {
-    actionRow.push({ text: '▶️ Guarda il Trailer', url: trailerUrl });
-  }
-  actionRow.push({
-    text: '🌐 Apri su TMDb',
-    url: `https://www.themoviedb.org/movie/${details.id}`,
-  });
-
-  const replyMarkup = {
-    inline_keyboard: [
-      actionRow,
-      [{ text: '✖️ Chiudi scheda', callback_data: 'close_msg' }],
-    ],
-  };
-
+  const replyMarkup = buildDetailKeyboard(details.id, region, releaseDate, trailerUrl);
   const imageUrl = getBestImageUrl(details, 'w780');
+
   if (imageUrl) {
     await tgApi('sendPhoto', {
       chat_id: chatId,
@@ -421,6 +605,76 @@ async function handleFuturoCommand(chatId) {
   });
 }
 
+async function handleCollezioneCommand(chatId) {
+  const items = stateStore.getCollection();
+  await sendMovieSlider({
+    chatId,
+    movies: items,
+    badge: `⭐ <b>LA TUA COLLEZIONE</b> · <i>${items.length} film salvati</i>`,
+    isCollection: true,
+    emptyMessage:
+      `⭐ <b>La tua collezione è vuota.</b>\n\n` +
+      `Premi <b>⭐ Salva in collezione</b> sotto qualsiasi film nello slider o nella scheda dettagliata: riceverai automaticamente una notifica il giorno della sua uscita al cinema!`,
+  });
+}
+
+async function handlePulisciCommand(chatId) {
+  const messageIds = stateStore.getDeletableMessages(chatId);
+  let deletedCount = 0;
+  const removedIds = [];
+
+  for (let i = 0; i < messageIds.length; i += 100) {
+    const chunk = messageIds.slice(i, i + 100);
+    const batchRes = await tgApi(
+      'deleteMessages',
+      { chat_id: chatId, message_ids: chunk },
+      { trackResult: false },
+    );
+
+    if (batchRes?.ok) {
+      deletedCount += chunk.length;
+      removedIds.push(...chunk);
+    } else {
+      for (const mid of chunk) {
+        const singleRes = await tgApi(
+          'deleteMessage',
+          { chat_id: chatId, message_id: mid },
+          { trackResult: false },
+        );
+        if (singleRes?.ok) {
+          deletedCount += 1;
+          removedIds.push(mid);
+        }
+      }
+    }
+  }
+
+  stateStore.clearTrackedMessages(chatId, removedIds);
+
+  const infoRes = await tgApi(
+    'sendMessage',
+    {
+      chat_id: chatId,
+      text:
+        deletedCount > 0
+          ? `🧹 Chat ripulita (${deletedCount} messaggi rimossi).`
+          : `🧹 Nessun messaggio recente da rimuovere (Telegram limita i bot alle ultime 48 ore).`,
+      parse_mode: 'HTML',
+    },
+    { trackResult: false },
+  );
+
+  if (infoRes?.ok && infoRes.result?.message_id) {
+    setTimeout(() => {
+      tgApi(
+        'deleteMessage',
+        { chat_id: chatId, message_id: infoRes.result.message_id },
+        { trackResult: false },
+      ).catch(() => {});
+    }, 4000);
+  }
+}
+
 async function handleNotificheCommand(chatId, arg) {
   const normalized = arg.trim().toLowerCase();
   if (normalized === 'italia' || normalized === 'it') {
@@ -437,7 +691,7 @@ async function handleNotificheCommand(chatId, arg) {
     text:
       `🔔 <b>Notifiche automatiche in background</b>\n\n` +
       `• <b>Ambito attivo:</b> ${label}\n` +
-      `• <b>Finestra monitorata:</b> prossimi ${NOTIFY_WINDOW_DAYS} giorni\n` +
+      `• <b>Finestra monitorata:</b> prossimi ${NOTIFY_WINDOW_DAYS} giorni + avviso il giorno d'uscita\n` +
       `• <b>Frequenza controllo:</b> ogni ${CHECK_INTERVAL_MINUTES} minuti\n\n` +
       `<i>Scegli quali uscite vuoi ricevere automaticamente:</i>`,
     parse_mode: 'HTML',
@@ -470,12 +724,75 @@ async function handleComandiCommand(chatId) {
       `🌍 <b>/nazione</b> <i>&lt;paese&gt;</i> — Film in uscita in una specifica nazione (es. <code>/nazione JP</code> o <code>/nazione Francia</code>)\n` +
       `📅 <b>/questanno</b> — Slider delle uscite rimanenti nell'anno corrente\n` +
       `🔮 <b>/futuro</b> — Film d'animazione annunciati per i prossimi anni\n` +
-      `🔔 <b>/notifiche</b> — Scegli se ricevere avvisi automatici per il mondo o solo per l'Italia (attivo: ${notifyLabel})\n` +
+      `⭐ <b>/collezione</b> — I tuoi film salvati (con notifica il giorno d'uscita)\n` +
+      `🔔 <b>/notifiche</b> — Imposta avvisi automatici Mondo o Solo Italia (attivo: ${notifyLabel})\n` +
+      `🧹 <b>/pulisci</b> — Pulisce i messaggi recenti della chat (ultime 48h)\n` +
       `📖 <b>/comandi</b> — Mostra questo elenco` +
       `</blockquote>\n\n` +
-      `✨ <i>Il bot controlla automaticamente in background ogni ${CHECK_INTERVAL_MINUTES} min i nuovi film in uscita entro ${NOTIFY_WINDOW_DAYS} giorni e filtra automaticamente i titoli non leggibili in alfabeto latino.</i>`,
+      `✨ <i>Il bot controlla automaticamente ogni ${CHECK_INTERVAL_MINUTES} min sia i nuovi film in arrivo entro ${NOTIFY_WINDOW_DAYS} giorni sia i film che escono proprio oggi al cinema.</i>`,
     parse_mode: 'HTML',
   });
+}
+
+// --- INVIO SINGOLA NOTIFICA ---
+
+async function sendMovieAlert({
+  movieId,
+  movie,
+  regionCode,
+  notifyRegionKey,
+  scopeLabel,
+  isReleaseDay = false,
+  isCollection = false,
+}) {
+  let details = null;
+  try {
+    details = await tmdb.fetchMovieDetails(movieId);
+  } catch (err) {
+    console.error(`[Monitor] Dettagli falliti per ${movieId}:`, err.message);
+  }
+
+  const releaseDate = extractRegionalReleaseDate(
+    details,
+    regionCode,
+    movie?.releaseDate || movie?.release_date,
+  );
+  const trailerUrl = extractTrailerUrl(details);
+
+  const caption = buildNotificationCaption({
+    title: getDisplayTitle(details || movie),
+    releaseDate,
+    studios: extractStudios(details),
+    countriesText: details ? formatCountryList(details.production_countries) : '',
+    scopeLabel,
+    isReleaseDay,
+    isCollection,
+  });
+
+  const replyMarkup = buildNotificationKeyboard(
+    movieId,
+    notifyRegionKey,
+    releaseDate,
+    trailerUrl,
+  );
+
+  const imageUrl = getBestImageUrl(details || movie, 'w780');
+  const result = imageUrl
+    ? await tgApi('sendPhoto', {
+        chat_id: MY_CHAT_ID,
+        photo: imageUrl,
+        caption,
+        parse_mode: 'HTML',
+        reply_markup: replyMarkup,
+      })
+    : await tgApi('sendMessage', {
+        chat_id: MY_CHAT_ID,
+        text: caption,
+        parse_mode: 'HTML',
+        reply_markup: replyMarkup,
+      });
+
+  return { ok: Boolean(result?.ok), releaseDate };
 }
 
 // --- CONTROLLO AUTOMATICO IN BACKGROUND ---
@@ -489,79 +806,120 @@ async function runBackgroundReleaseCheck() {
     const horizon = addDaysIso(NOTIFY_WINDOW_DAYS);
     const notifyRegion = stateStore.getNotifyRegion();
     const isItalyOnly = notifyRegion === 'IT';
+    const regionCode = isItalyOnly ? 'IT' : null;
+    const scopeLabel = isItalyOnly ? '🇮🇹 Sale italiane' : '🌍 Cinema nel mondo';
 
-    const movies = await tmdb.collectCinemaMovies({
+    const alertedThisCycle = new Set();
+
+    // 1. Notifiche di uscita per i film salvati nella Collezione
+    for (const item of stateStore.getCollection()) {
+      if (!item.releaseNotified && item.releaseDate && item.releaseDate <= today) {
+        const itemRegion = item.region || regionCode;
+        const itemScope = item.region
+          ? `${resolveCountry(item.region)?.flag || '🌍'} Sale ${resolveCountry(item.region)?.name || item.region}`
+          : scopeLabel;
+
+        const { ok } = await sendMovieAlert({
+          movieId: item.id,
+          movie: item,
+          regionCode: itemRegion,
+          notifyRegionKey: item.region || 'GLOBAL',
+          scopeLabel: itemScope,
+          isReleaseDay: true,
+          isCollection: true,
+        });
+
+        if (ok) {
+          stateStore.markCollectionItemNotified(item.id);
+          stateStore.markReleaseDayNotified(item.id);
+          stateStore.markNotified(item.id);
+          alertedThisCycle.add(item.id);
+        }
+        await new Promise(resolve => setTimeout(resolve, 400));
+      }
+    }
+
+    // 2. Scoperta film in uscita nella finestra 1-2 mesi
+    const upcomingMovies = await tmdb.collectCinemaMovies({
       dateGte: today,
       dateLte: horizon,
-      region: isItalyOnly ? 'IT' : undefined,
+      region: regionCode || undefined,
       sortBy: isItalyOnly ? 'release_date.asc' : 'primary_release_date.asc',
       maxResults: 40,
       maxPages: 4,
     });
 
     if (!stateStore.isMonitorInitialized()) {
-      stateStore.markMonitorInitialized(movies.map(m => m.id));
-      console.log(`[Monitor] Baseline inizializzata con ${movies.length} film.`);
-      return;
+      stateStore.markMonitorInitialized(upcomingMovies.map(m => m.id));
+      console.log(`[Monitor] Baseline inizializzata con ${upcomingMovies.length} film.`);
+    } else {
+      const newUpcoming = upcomingMovies.filter(
+        m => !stateStore.hasNotified(m.id) && !alertedThisCycle.has(m.id),
+      );
+
+      for (const movie of newUpcoming) {
+        const isToday = movie.release_date === today && !isItalyOnly;
+        const { ok, releaseDate } = await sendMovieAlert({
+          movieId: movie.id,
+          movie,
+          regionCode,
+          notifyRegionKey: notifyRegion,
+          scopeLabel,
+          isReleaseDay: isToday,
+        });
+
+        if (ok) {
+          stateStore.markNotified(movie.id);
+          if (releaseDate === today) {
+            stateStore.markReleaseDayNotified(movie.id);
+          }
+          alertedThisCycle.add(movie.id);
+        }
+        await new Promise(resolve => setTimeout(resolve, 400));
+      }
     }
 
-    const newMovies = movies.filter(m => !stateStore.hasNotified(m.id));
-    if (!newMovies.length) return;
+    // 3. Avviso dedicato il giorno stesso dell'uscita (releaseDate === today)
+    const todayCandidates = await tmdb.collectCinemaMovies({
+      dateGte: today,
+      dateLte: today,
+      region: regionCode || undefined,
+      sortBy: isItalyOnly ? 'release_date.asc' : 'primary_release_date.asc',
+      maxResults: 25,
+      maxPages: 2,
+    });
 
-    console.log(`[Monitor] Trovati ${newMovies.length} nuovi film d'animazione in uscita.`);
-
-    for (const movie of newMovies) {
-      let details = null;
-      try {
-        details = await tmdb.fetchMovieDetails(movie.id);
-      } catch (err) {
-        console.error(`[Monitor] Dettagli falliti per ${movie.id}:`, err.message);
+    for (const movie of todayCandidates) {
+      if (stateStore.hasReleaseDayNotified(movie.id) || alertedThisCycle.has(movie.id)) {
+        continue;
       }
 
-      const regionCode = isItalyOnly ? 'IT' : null;
-      const releaseDate = extractRegionalReleaseDate(details, regionCode, movie.release_date);
-      const trailerUrl = extractTrailerUrl(details);
+      let effectiveReleaseDate = movie.release_date;
+      if (regionCode) {
+        try {
+          const details = await tmdb.fetchMovieDetails(movie.id);
+          effectiveReleaseDate = extractRegionalReleaseDate(details, regionCode, movie.release_date);
+        } catch {
+          effectiveReleaseDate = movie.release_date;
+        }
+      }
 
-      const caption = buildNotificationCaption({
-        title: getDisplayTitle(details || movie),
-        releaseDate,
-        studios: extractStudios(details),
-        countriesText: details ? formatCountryList(details.production_countries) : '',
-        scopeLabel: isItalyOnly ? '🇮🇹 Sale italiane' : '🌍 Cinema nel mondo',
+      if (effectiveReleaseDate !== today) continue;
+
+      const { ok } = await sendMovieAlert({
+        movieId: movie.id,
+        movie,
+        regionCode,
+        notifyRegionKey: notifyRegion,
+        scopeLabel,
+        isReleaseDay: true,
       });
 
-      const buttons = [
-        [
-          {
-            text: '📋 Scheda completa e Trailer',
-            callback_data: buildInfoCallbackData(movie.id, notifyRegion, releaseDate),
-          },
-        ],
-      ];
-      if (trailerUrl) {
-        buttons.push([{ text: '▶️ Guarda subito il Trailer', url: trailerUrl }]);
-      }
-
-      const imageUrl = getBestImageUrl(details || movie, 'w780');
-      const result = imageUrl
-        ? await tgApi('sendPhoto', {
-            chat_id: MY_CHAT_ID,
-            photo: imageUrl,
-            caption,
-            parse_mode: 'HTML',
-            reply_markup: { inline_keyboard: buttons },
-          })
-        : await tgApi('sendMessage', {
-            chat_id: MY_CHAT_ID,
-            text: caption,
-            parse_mode: 'HTML',
-            reply_markup: { inline_keyboard: buttons },
-          });
-
-      if (result?.ok) {
+      if (ok) {
+        stateStore.markReleaseDayNotified(movie.id);
         stateStore.markNotified(movie.id);
+        alertedThisCycle.add(movie.id);
       }
-
       await new Promise(resolve => setTimeout(resolve, 400));
     }
   } catch (err) {
@@ -595,6 +953,18 @@ app.post('/webhook', async (req, res) => {
         return;
       }
 
+      if (data.startsWith('scol_')) {
+        const [, sessionId, idxStr] = data.split('_');
+        await handleSliderCollectionToggle(cb, sessionId, parseInt(idxStr, 10));
+        return;
+      }
+
+      if (data.startsWith('mcol_')) {
+        const [, movieId, region = 'GLOBAL', fallbackDate = ''] = data.split('_');
+        await handleCardCollectionToggle(cb, movieId, region, fallbackDate);
+        return;
+      }
+
       await tgApi('answerCallbackQuery', { callback_query_id: cb.id });
 
       if (data.startsWith('info_')) {
@@ -614,7 +984,7 @@ app.post('/webhook', async (req, res) => {
           text:
             `🔔 <b>Notifiche automatiche aggiornate!</b>\n\n` +
             `• <b>Ambito attivo:</b> ${label}\n` +
-            `• <b>Finestra monitorata:</b> prossimi ${NOTIFY_WINDOW_DAYS} giorni\n` +
+            `• <b>Finestra monitorata:</b> prossimi ${NOTIFY_WINDOW_DAYS} giorni + avviso il giorno d'uscita\n` +
             `• <b>Frequenza controllo:</b> ogni ${CHECK_INTERVAL_MINUTES} minuti`,
           parse_mode: 'HTML',
           reply_markup: {
@@ -647,6 +1017,8 @@ app.post('/webhook', async (req, res) => {
     const chatId = String(message.chat.id);
     if (chatId !== MY_CHAT_ID) return;
 
+    stateStore.trackMessage(chatId, message.message_id, (message.date || Date.now() / 1000) * 1000);
+
     const rawText = message.text.trim();
     const [rawCmd, ...argParts] = rawText.split(/\s+/);
     const cmd = rawCmd.split('@')[0].toLowerCase();
@@ -663,6 +1035,10 @@ app.post('/webhook', async (req, res) => {
       await handleQuestAnnoCommand(chatId);
     } else if (cmd === '/futuro') {
       await handleFuturoCommand(chatId);
+    } else if (cmd === '/collezione') {
+      await handleCollezioneCommand(chatId);
+    } else if (cmd === '/pulisci') {
+      await handlePulisciCommand(chatId);
     } else if (cmd === '/notifiche') {
       await handleNotificheCommand(chatId, arg);
     } else {
@@ -686,7 +1062,9 @@ async function registerBotCommands() {
       { command: 'nazione', description: 'Film in uscita per nazione (es. /nazione JP)' },
       { command: 'questanno', description: 'Uscite al cinema rimanenti quest’anno' },
       { command: 'futuro', description: 'Film d’animazione annunciati per i prossimi anni' },
+      { command: 'collezione', description: 'I tuoi film salvati con avviso all’uscita' },
       { command: 'notifiche', description: 'Imposta notifiche automatiche (Mondo / Italia)' },
+      { command: 'pulisci', description: 'Pulisce i messaggi recenti della chat' },
       { command: 'comandi', description: 'Mostra la guida completa dei comandi' },
     ],
   });

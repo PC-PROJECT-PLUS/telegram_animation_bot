@@ -6,6 +6,7 @@ import test from 'node:test';
 import { resolveCountry } from '../src/countries.js';
 import {
   buildDetailCaption,
+  buildNotificationCaption,
   buildSlideCaption,
   formatItalianDate,
   formatRuntime,
@@ -95,22 +96,58 @@ test('buildSlideCaption include titolo, data leggibile e studio', () => {
   assert.ok(caption.includes('<blockquote>'));
 });
 
-test('createStateStore persiste film notificati, regione e sessioni slider', () => {
+test('createStateStore persiste film notificati, collezione, messaggi tracciati e releaseDay', () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-anim-test-'));
   const stateFile = path.join(tempDir, 'state.json');
 
   const store1 = createStateStore(stateFile);
   store1.markNotified(101);
+  store1.markReleaseDayNotified(101);
   store1.setNotifyRegion('IT');
   store1.saveSliderSession('abc123', { badge: 'test', movies: [{ id: 101 }] });
+  store1.addToCollection({ id: 202, title: 'Film Futuro', releaseDate: '2026-12-25', releaseNotified: false });
+  store1.trackMessage('999', 50, Date.now());
+  store1.trackMessage('999', 49, Date.now() - 49 * 60 * 60 * 1000); // > 48h
 
   const store2 = createStateStore(stateFile);
   assert.equal(store2.hasNotified(101), true);
+  assert.equal(store2.hasReleaseDayNotified(101), true);
   assert.equal(store2.hasNotified(999), false);
   assert.equal(store2.getNotifyRegion(), 'IT');
   assert.equal(store2.getSliderSession('abc123').movies[0].id, 101);
+  assert.equal(store2.isInCollection(202), true);
+  assert.equal(store2.getCollection().length, 1);
+  assert.deepEqual(store2.getDeletableMessages('999'), [50]);
+
+  store2.markCollectionItemNotified(202);
+  assert.equal(store2.getCollection()[0].releaseNotified, true);
+  assert.equal(store2.removeFromCollection(202), true);
+  assert.equal(store2.isInCollection(202), false);
 
   fs.rmSync(tempDir, { recursive: true, force: true });
+});
+
+test('buildNotificationCaption distingue anteprima, giorno uscita e collezione', () => {
+  const releaseDayCaption = buildNotificationCaption({
+    title: 'Film Oggi',
+    releaseDate: '2026-12-04',
+    studios: 'Pixar',
+    countriesText: '🇺🇸 Stati Uniti',
+    scopeLabel: '🌍 Cinema nel mondo',
+    isReleaseDay: true,
+  });
+  assert.ok(releaseDayCaption.includes('ESCE OGGI AL CINEMA'));
+
+  const collectionCaption = buildNotificationCaption({
+    title: 'Film Salvato',
+    releaseDate: '2026-12-04',
+    studios: 'Studio Ghibli',
+    countriesText: '🇯🇵 Giappone',
+    scopeLabel: '🇮🇹 Sale italiane',
+    isReleaseDay: true,
+    isCollection: true,
+  });
+  assert.ok(collectionCaption.includes('TUA COLLEZIONE'));
 });
 
 test('createTmdbClient filtra titoli illeggibili ed estrae date regionali e trailer', async () => {

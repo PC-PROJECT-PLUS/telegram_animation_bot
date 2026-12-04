@@ -4,9 +4,14 @@ import path from 'node:path';
 const DEFAULT_STATE = {
   monitorInitialized: false,
   notifiedMovieIds: [],
+  releaseDayNotifiedIds: [],
   notifyRegion: 'GLOBAL', // 'GLOBAL' | 'IT'
+  collection: [],
+  trackedMessages: [],
   sliderSessions: {},
 };
+
+const FORTY_EIGHT_HOURS_MS = 48 * 60 * 60 * 1000;
 
 export function createStateStore(filePath = path.resolve(process.cwd(), 'data', 'state.json')) {
   let state = structuredClone(DEFAULT_STATE);
@@ -19,7 +24,12 @@ export function createStateStore(filePath = path.resolve(process.cwd(), 'data', 
       state = {
         monitorInitialized: Boolean(parsed.monitorInitialized),
         notifiedMovieIds: Array.isArray(parsed.notifiedMovieIds) ? parsed.notifiedMovieIds : [],
+        releaseDayNotifiedIds: Array.isArray(parsed.releaseDayNotifiedIds)
+          ? parsed.releaseDayNotifiedIds
+          : [],
         notifyRegion: parsed.notifyRegion === 'IT' ? 'IT' : 'GLOBAL',
+        collection: Array.isArray(parsed.collection) ? parsed.collection : [],
+        trackedMessages: Array.isArray(parsed.trackedMessages) ? parsed.trackedMessages : [],
         sliderSessions:
           parsed.sliderSessions && typeof parsed.sliderSessions === 'object'
             ? parsed.sliderSessions
@@ -71,6 +81,19 @@ export function createStateStore(filePath = path.resolve(process.cwd(), 'data', 
         save();
       }
     },
+    hasReleaseDayNotified(movieId) {
+      return state.releaseDayNotifiedIds.includes(Number(movieId));
+    },
+    markReleaseDayNotified(movieId) {
+      const id = Number(movieId);
+      if (!state.releaseDayNotifiedIds.includes(id)) {
+        state.releaseDayNotifiedIds.push(id);
+        if (state.releaseDayNotifiedIds.length > 2000) {
+          state.releaseDayNotifiedIds = state.releaseDayNotifiedIds.slice(-1500);
+        }
+        save();
+      }
+    },
     getNotifyRegion() {
       return state.notifyRegion;
     },
@@ -79,6 +102,88 @@ export function createStateStore(filePath = path.resolve(process.cwd(), 'data', 
       save();
       return state.notifyRegion;
     },
+    // --- COLLEZIONE ---
+    getCollection() {
+      return state.collection
+        .slice()
+        .sort((a, b) => (a.releaseDate || '9999-99-99').localeCompare(b.releaseDate || '9999-99-99'));
+    },
+    isInCollection(movieId) {
+      const id = Number(movieId);
+      return state.collection.some(item => Number(item.id) === id);
+    },
+    addToCollection(item) {
+      const id = Number(item.id);
+      if (state.collection.some(existing => Number(existing.id) === id)) {
+        return false;
+      }
+      state.collection.push({
+        id,
+        title: item.title || '',
+        original_title: item.original_title || '',
+        releaseDate: item.releaseDate || '',
+        region: item.region || null,
+        poster_path: item.poster_path || null,
+        backdrop_path: item.backdrop_path || null,
+        releaseNotified: Boolean(item.releaseNotified),
+        addedAt: Date.now(),
+      });
+      save();
+      return true;
+    },
+    removeFromCollection(movieId) {
+      const id = Number(movieId);
+      const before = state.collection.length;
+      state.collection = state.collection.filter(item => Number(item.id) !== id);
+      if (state.collection.length !== before) {
+        save();
+        return true;
+      }
+      return false;
+    },
+    markCollectionItemNotified(movieId) {
+      const id = Number(movieId);
+      const found = state.collection.find(item => Number(item.id) === id);
+      if (found && !found.releaseNotified) {
+        found.releaseNotified = true;
+        save();
+      }
+    },
+    // --- TRACCIAMENTO MESSAGGI PER /pulisci ---
+    trackMessage(chatId, messageId, ts = Date.now()) {
+      if (!chatId || !messageId) return;
+      const cid = String(chatId);
+      const mid = Number(messageId);
+      const cutoff = Date.now() - FORTY_EIGHT_HOURS_MS;
+      state.trackedMessages = state.trackedMessages.filter(m => m.ts >= cutoff);
+      if (!state.trackedMessages.some(m => m.chatId === cid && m.messageId === mid)) {
+        state.trackedMessages.push({ chatId: cid, messageId: mid, ts });
+      }
+      if (state.trackedMessages.length > 400) {
+        state.trackedMessages = state.trackedMessages.slice(-400);
+      }
+      save();
+    },
+    getDeletableMessages(chatId) {
+      const cid = String(chatId);
+      const cutoff = Date.now() - FORTY_EIGHT_HOURS_MS + 60_000;
+      return state.trackedMessages
+        .filter(m => m.chatId === cid && m.ts >= cutoff)
+        .map(m => m.messageId);
+    },
+    clearTrackedMessages(chatId, deletedIds = null) {
+      const cid = String(chatId);
+      if (!deletedIds) {
+        state.trackedMessages = state.trackedMessages.filter(m => m.chatId !== cid);
+      } else {
+        const set = new Set(deletedIds);
+        state.trackedMessages = state.trackedMessages.filter(
+          m => m.chatId !== cid || !set.has(m.messageId),
+        );
+      }
+      save();
+    },
+    // --- SESSIONI SLIDER ---
     saveSliderSession(sessionId, sessionData) {
       state.sliderSessions[sessionId] = {
         ...sessionData,

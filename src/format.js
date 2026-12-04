@@ -134,16 +134,31 @@ export function buildNotificationCaption({
   studios,
   countriesText,
   scopeLabel,
+  isReleaseDay = false,
+  isCollection = false,
 }) {
+  let header = `🔔 <b>NUOVO FILM D'ANIMAZIONE IN ARRIVO</b>`;
+  if (isCollection) {
+    header = `🎉 <b>ESCE OGGI UN FILM DELLA TUA COLLEZIONE!</b>`;
+  } else if (isReleaseDay) {
+    header = `🍿 <b>ESCE OGGI AL CINEMA!</b>`;
+  }
+
+  const infoLines = [
+    `📅 <b>Uscita:</b> ${escapeHtml(formatItalianDate(releaseDate))}`,
+    `🏢 <b>Studio:</b> ${escapeHtml(studios || 'Non specificato')}`,
+  ];
+  if (countriesText) {
+    infoLines.push(`🌍 <b>Origine:</b> ${escapeHtml(countriesText)}`);
+  }
+
   const lines = [
-    `🔔 <b>NUOVO FILM D'ANIMAZIONE IN ARRIVO</b>`,
+    header,
     scopeLabel ? `<i>Ambito: ${escapeHtml(scopeLabel)}</i>` : '',
     '',
     `🎬 <b>${escapeHtml(title)}</b>`,
     '',
-    `📅 <b>Uscita:</b> ${escapeHtml(formatItalianDate(releaseDate))}`,
-    `🏢 <b>Studio:</b> ${escapeHtml(studios || 'Non specificato')}`,
-    countriesText ? `🌍 <b>Paese:</b> ${escapeHtml(countriesText)}` : '',
+    `<blockquote>${infoLines.join('\n')}</blockquote>`,
   ].filter((line, idx, arr) => !(line === '' && (idx === 0 || arr[idx - 1] === '')));
 
   return lines.join('\n');
