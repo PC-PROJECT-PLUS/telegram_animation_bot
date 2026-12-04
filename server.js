@@ -33,18 +33,31 @@ async function fetchCinemaAnimation({ dateGte, dateLte, page = 1, sortBy = 'prim
   const url = new URL('https://api.themoviedb.org/3/discover/movie');
   url.searchParams.set('api_key', TMDB_API_KEY);
   url.searchParams.set('with_genres', '16');           // Genere: Animazione
-  url.searchParams.set('with_release_type', '2|3');    // Solo uscita al cinema (limitata o nazionale)
-  url.searchParams.set('with_runtime.gte', '45');      // Esclude micro-corti sotto i 45 minuti
+  url.searchParams.set('with_release_type', '2|3');    // Solo uscita al cinema
+  url.searchParams.set('with_runtime.gte', '45');      // Esclude corti sotto i 45 min
   url.searchParams.set('language', 'it-IT');
   url.searchParams.set('sort_by', sortBy);
   url.searchParams.set('page', String(page));
 
-  if (dateGte) url.searchParams.set('release_date.gte', dateGte);
-  if (dateLte) url.searchParams.set('release_date.lte', dateLte);
+  // Usa primary_release_date per evitare riedizioni o vecchi film
+  if (dateGte) url.searchParams.set('primary_release_date.gte', dateGte);
+  if (dateLte) url.searchParams.set('primary_release_date.lte', dateLte);
 
   const res = await fetch(url);
   if (!res.ok) throw new Error(`TMDb HTTP ${res.status}`);
-  return res.json();
+  const data = await res.json();
+
+  // Filtro aggiuntivo lato server per garantire date coerenti
+  if (data.results) {
+    data.results = data.results.filter(m => {
+      if (!m.release_date) return false;
+      if (dateGte && m.release_date < dateGte) return false;
+      if (dateLte && m.release_date > dateLte) return false;
+      return true;
+    });
+  }
+
+  return data;
 }
 
 async function fetchMovieDetails(movieId) {
