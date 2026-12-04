@@ -44,7 +44,7 @@ let isCheckingBackground = false;
 
 // --- HELPER TELEGRAM ---
 
-async function tgApi(method, body, { trackResult = true } = {}) {
+async function tgApi(method, body, { trackResult = true, silentError = false } = {}) {
   const res = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/${method}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -52,7 +52,7 @@ async function tgApi(method, body, { trackResult = true } = {}) {
   });
   const json = await res.json();
 
-  if (!json.ok && !String(json.description || '').includes('message is not modified')) {
+  if (!silentError && !json.ok && !String(json.description || '').includes('message is not modified')) {
     console.error(`Telegram API ${method} errore:`, json.description || json);
   }
 
@@ -618,32 +618,79 @@ async function handleCollezioneCommand(chatId) {
   });
 }
 
-async function handlePulisciCommand(chatId) {
-  const messageIds = stateStore.getDeletableMessages(chatId);
-  let deletedCount = 0;
-  const removedIds = [];
+async function deleteSingleMessage(chatId, messageId) {
+  const res = await tgApi(
+    'deleteMessage',
+    { chat_id: chatId, message_id: messageId },
+    { trackResult: false, silentError: true },
+  );
+  if (res?.ok) return { deleted: true, olderThan48h: false };
+  const desc = String(res?.description || '').toLowerCase();
+  return {
+    deleted: false,
+    olderThan48h: desc.includes("can't be deleted") || desc.includes('too old'),
+  };
+}
 
-  for (let i = 0; i < messageIds.length; i += 100) {
-    const chunk = messageIds.slice(i, i + 100);
+async function handlePulisciCommand(chatId, triggerMessageId) {
+  const idSet = new Set(stateStore.getDeletableMessages(chatId));
+  if (triggerMessageId) {
+    const startId = Number(triggerMessageId);
+    const minId = Math.max(1, startId - 499);
+    for (let mid = startId; mid >= minId; mid -= 1) {
+      idSet.add(mid);
+    }
+  }
+
+  const allIds = Array.from(idSet).sort((a, b) => b - a);
+  const removedIds = [];
+  let deletedCount = 0;
+  let hit48hLimit = false;
+  let consecutiveFailures = 0;
+
+  for (let i = 0; i < allIds.length; i += 100) {
+    if (consecutiveFailures >= 50) break;
+    const chunk = allIds.slice(i, i + 100);
     const batchRes = await tgApi(
       'deleteMessages',
       { chat_id: chatId, message_ids: chunk },
-      { trackResult: false },
+      { trackResult: false, silentError: true },
     );
 
     if (batchRes?.ok) {
       deletedCount += chunk.length;
       removedIds.push(...chunk);
-    } else {
-      for (const mid of chunk) {
-        const singleRes = await tgApi(
-          'deleteMessage',
-          { chat_id: chatId, message_id: mid },
-          { trackResult: false },
-        );
-        if (singleRes?.ok) {
+      consecutiveFailures = 0;
+      continue;
+    }
+
+    // Fallback a sotto-blocchi da 20 e poi singoli per gestire eventuali messaggi >48h nel blocco
+    for (let j = 0; j < chunk.length; j += 20) {
+      if (consecutiveFailures >= 50) break;
+      const subChunk = chunk.slice(j, j + 20);
+      const subRes = await tgApi(
+        'deleteMessages',
+        { chat_id: chatId, message_ids: subChunk },
+        { trackResult: false, silentError: true },
+      );
+
+      if (subRes?.ok) {
+        deletedCount += subChunk.length;
+        removedIds.push(...subChunk);
+        consecutiveFailures = 0;
+        continue;
+      }
+
+      for (const mid of subChunk) {
+        const single = await deleteSingleMessage(chatId, mid);
+        if (single.deleted) {
           deletedCount += 1;
           removedIds.push(mid);
+          consecutiveFailures = 0;
+        } else {
+          if (single.olderThan48h) hit48hLimit = true;
+          consecutiveFailures += 1;
+          if (consecutiveFailures >= 50) break;
         }
       }
     }
@@ -651,14 +698,19 @@ async function handlePulisciCommand(chatId) {
 
   stateStore.clearTrackedMessages(chatId, removedIds);
 
+  let statusText = '🧹 Chat ripulita.';
+  if (hit48hLimit) {
+    statusText =
+      '🧹 Messaggi recenti rimossi.\n<i>Nota: Telegram impedisce ai bot di eliminare messaggi più vecchi di 48 ore (quelli più vecchi vanno rimossi con "Cancella cronologia" su Telegram).</i>';
+  } else if (deletedCount === 0) {
+    statusText = '🧹 Nessun messaggio recente da rimuovere.';
+  }
+
   const infoRes = await tgApi(
     'sendMessage',
     {
       chat_id: chatId,
-      text:
-        deletedCount > 0
-          ? `🧹 Chat ripulita (${deletedCount} messaggi rimossi).`
-          : `🧹 Nessun messaggio recente da rimuovere (Telegram limita i bot alle ultime 48 ore).`,
+      text: statusText,
       parse_mode: 'HTML',
     },
     { trackResult: false },
@@ -669,9 +721,9 @@ async function handlePulisciCommand(chatId) {
       tgApi(
         'deleteMessage',
         { chat_id: chatId, message_id: infoRes.result.message_id },
-        { trackResult: false },
+        { trackResult: false, silentError: true },
       ).catch(() => {});
-    }, 4000);
+    }, hit48hLimit ? 7000 : 3500);
   }
 }
 
@@ -1038,7 +1090,7 @@ app.post('/webhook', async (req, res) => {
     } else if (cmd === '/collezione') {
       await handleCollezioneCommand(chatId);
     } else if (cmd === '/pulisci') {
-      await handlePulisciCommand(chatId);
+      await handlePulisciCommand(chatId, message.message_id);
     } else if (cmd === '/notifiche') {
       await handleNotificheCommand(chatId, arg);
     } else {
